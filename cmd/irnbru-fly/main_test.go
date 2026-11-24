@@ -9,6 +9,9 @@ import (
 	"testing"
 
 	"github.com/superfly/flyctl/iostreams"
+	"github.com/superfly/macaroon"
+	"github.com/superfly/macaroon/flyio"
+	"github.com/superfly/macaroon/resset"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -58,5 +61,50 @@ func TestTransportRejectsOtherDestinationsAndRedirects(t *testing.T) {
 	}
 	if touched != 1 {
 		t.Fatal(touched)
+	}
+}
+
+func TestImportAttenuatesToSelectedApp(t *testing.T) {
+	key := macaroon.SigningKey(bytes.Repeat([]byte{1}, 32))
+	root, err := macaroon.New([]byte("fixture"), flyio.LocationPermission, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := root.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := macaroon.ToAuthorizationHeader(raw)
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.String() != "https://api.fly.io/graphql" {
+			t.Fatal("unexpected destination")
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"data":{"appcompact":{"name":"fixture","internalNumericId":42}}}`))}, nil
+	})
+	scoped, err := scopedToken(context.Background(), "fixture", token, transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(scoped, token) {
+		t.Fatal("retained input token")
+	}
+	perm, ds, err := flyio.ParsePermissionAndDischargeTokens(scoped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := macaroon.Decode(perm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cavs, err := m.Verify(key, ds, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	apps := macaroon.GetCaveats[*flyio.Apps](cavs)
+	if len(apps) != 1 || len(apps[0].Apps) != 1 || apps[0].Apps[42] != resset.ActionRead {
+		t.Fatal("missing app read caveat")
+	}
+	if _, err = scopedToken(context.Background(), "other", token, transport); err == nil {
+		t.Fatal("accepted wrong app")
 	}
 }

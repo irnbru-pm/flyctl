@@ -1,13 +1,13 @@
 #!/bin/bash
 set -euo pipefail
-cd "$(git rev-parse --show-toplevel)"
+cd "$(dirname "$0")/.."
 out="$PWD/.irnbru-release"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 app="$stage/Fly.app"
 mkdir -p "$out" "$app/Contents/"{MacOS,Helpers,Resources}
 export MACOSX_DEPLOYMENT_TARGET=27.0
-GOARCH=arm64 CGO_ENABLED=1 go build -mod=readonly -trimpath -o "$app/Contents/Helpers/fly-worker" ./cmd/irnbru-fly
+GOFLAGS= GOWORK=off GOARCH=arm64 CGO_ENABLED=1 go build -buildvcs=false -mod=readonly -trimpath -o "$app/Contents/Helpers/fly-worker" ./cmd/irnbru-fly
 xcrun clang++ -std=c++17 -arch arm64 -fobjc-arc -framework Foundation -framework Security isotope/launcher.mm -o "$app/Contents/MacOS/fly"
 cp LICENSE "$app/Contents/Resources/"
 python3 - "$app/Contents/Info.plist" <<'PY'
