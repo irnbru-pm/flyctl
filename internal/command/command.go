@@ -119,9 +119,7 @@ func newRunE(fn Runner, preparers ...preparers.Preparer) func(*cobra.Command, []
 			if cmd.Flags().Changed("access-token") && (cmd.CommandPath() == "flyctl auth login" || cmd.CommandPath() == "flyctl auth logout" || cmd.CommandPath() == "flyctl auth signup") {
 				return fmt.Errorf("omit the inline token when changing a managed login")
 			}
-			if cmd.Flags().Changed("password") || cmd.Flags().Changed("otp") || cmd.Flags().Changed("code") {
-				return fmt.Errorf("inline credentials cannot be included in a managed invocation; use browser login")
-			}
+
 		}
 		ctx, inheritedTrace := tracing.ExtractProcessContext(cmd.Context())
 		ctx = NewContext(ctx, cmd)
