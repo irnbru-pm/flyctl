@@ -47,3 +47,4 @@ release.json
 .fly
 CLAUDE.md
 .claude/settings.local.json
+/.irnbru-release/
