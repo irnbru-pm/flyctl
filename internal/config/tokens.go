@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/superfly/flyctl/internal/irnbru"
 	"maps"
 	"slices"
 	"strconv"
@@ -162,6 +163,9 @@ func commitTokenRefresh(m *tokenMonitor, t, before, updated *tokens.Tokens, file
 		if current != nil {
 			// Make progress even if the watcher has stopped after a read error.
 			updated = current
+		}
+		if irnbru.Enabled && err != nil {
+			return err
 		}
 		if err == nil {
 			m.disk = updated.Copy()

@@ -3,6 +3,7 @@ package config
 import (
 	"context"
 	"errors"
+	"github.com/superfly/flyctl/internal/irnbru"
 	"io/fs"
 	"sync"
 	"time"
@@ -137,6 +138,23 @@ func Load(ctx context.Context, path string) (*Config, error) {
 	// Finally, apply command line options, overriding any previous setting
 	cfg.applyFlags(flagctx.FromContext(ctx))
 
+	if irnbru.Enabled {
+		cfg.AutoUpdate = false
+		cfg.SendMetrics = false
+		external := flagctx.FromContext(ctx).Changed(flagnames.AccessToken) || env.First(AccessTokenEnvKey, APITokenEnvKey) != ""
+		if external {
+			return cfg, nil
+		}
+		cfg.Tokens = new(tokens.Tokens)
+		if !irnbru.NeedsSession() {
+			return cfg, nil
+		}
+		session, err := irnbru.Read()
+		if err != nil {
+			return nil, err
+		}
+		cfg.Tokens = tokens.ParseFromFile(session, path)
+	}
 	return cfg, nil
 }
 

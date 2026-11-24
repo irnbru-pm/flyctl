@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"context"
+	"github.com/superfly/flyctl/internal/irnbru"
 	"io"
 	"maps"
 	"os"
@@ -19,6 +20,9 @@ import (
 )
 
 func ReadAccessToken(path string) (string, error) {
+	if irnbru.Enabled {
+		return irnbru.Read()
+	}
 	s := struct {
 		AccessToken string `yaml:"access_token"`
 	}{}
@@ -32,6 +36,9 @@ func ReadAccessToken(path string) (string, error) {
 // SetAccessToken sets the value of the access token at the configuration file
 // found at path.
 func SetAccessToken(path, token string) error {
+	if irnbru.Enabled {
+		return irnbru.Change("save", token)
+	}
 	return set(path, map[string]any{
 		AccessTokenFileKey: token,
 	})
@@ -41,6 +48,9 @@ func SetAccessToken(path, token string) error {
 // began, returning the disk tokens on mismatch so the monitor can adopt them.
 // Compare parsed tokens because config files may include a scheme prefix.
 func setAccessTokenIfUnchanged(path string, before, updated *tokens.Tokens) (current *tokens.Tokens, err error) {
+	if irnbru.Enabled {
+		return nil, irnbru.Change("save", updated.All())
+	}
 	unlock, err := filemu.Lock(context.Background(), lockPath())
 	if err != nil {
 		return nil, err
@@ -78,6 +88,9 @@ func SetLastLogin(path string, timestamp time.Time) error {
 // SetMetricsToken sets the value of the metrics token at the configuration file
 // found at path.
 func SetMetricsToken(path, token string) error {
+	if irnbru.Enabled {
+		return nil
+	}
 	return set(path, map[string]any{
 		MetricsTokenFileKey: token,
 	})
@@ -136,6 +149,11 @@ func SetAppSecretsMinvers(path string, minvers AppSecretsMinvers) error {
 // Clear clears the access token, metrics token, last login timestamp, and wireguard-related keys of the configuration
 // file found at path.
 func Clear(path string) (err error) {
+	if irnbru.Enabled {
+		if err := irnbru.Change("delete", ""); err != nil {
+			return err
+		}
+	}
 	return set(path, map[string]any{
 		AccessTokenFileKey:      "",
 		MetricsTokenFileKey:     "",

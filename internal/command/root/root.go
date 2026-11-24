@@ -3,6 +3,7 @@ package root
 
 import (
 	"context"
+	"github.com/superfly/flyctl/internal/irnbru"
 	"log"
 	"os"
 	"path/filepath"
@@ -90,6 +91,9 @@ func New() *cobra.Command {
 		exe = "fly"
 	} else {
 		exe = filepath.Base(exePath)
+		if irnbru.Enabled {
+			exe = "flyctl"
+		}
 	}
 
 	root := command.New(exe, short, long, run)

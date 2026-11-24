@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/superfly/flyctl/internal/irnbru"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -109,6 +110,19 @@ func newRunE(fn Runner, preparers ...preparers.Preparer) func(*cobra.Command, []
 	}
 
 	return func(cmd *cobra.Command, _ []string) (err error) {
+		if irnbru.Enabled {
+			irnbru.SelectCommand(cmd.CommandPath())
+			switch cmd.CommandPath() {
+			case "flyctl version upgrade":
+				return fmt.Errorf("%s is unavailable with a managed session", cmd.CommandPath())
+			}
+			if cmd.Flags().Changed("access-token") && (cmd.CommandPath() == "flyctl auth login" || cmd.CommandPath() == "flyctl auth logout" || cmd.CommandPath() == "flyctl auth signup") {
+				return fmt.Errorf("omit the inline token when changing a managed login")
+			}
+			if cmd.Flags().Changed("password") || cmd.Flags().Changed("otp") || cmd.Flags().Changed("code") {
+				return fmt.Errorf("inline credentials cannot be included in a managed invocation; use browser login")
+			}
+		}
 		ctx, inheritedTrace := tracing.ExtractProcessContext(cmd.Context())
 		ctx = NewContext(ctx, cmd)
 		ctx = flag.NewContext(ctx, cmd.Flags())
@@ -297,6 +311,9 @@ func loadCache(ctx context.Context) (context.Context, error) {
 }
 
 func startQueryingForNewRelease(ctx context.Context) (context.Context, error) {
+	if irnbru.Enabled {
+		return ctx, nil
+	}
 	logger := logger.FromContext(ctx)
 
 	cache := cache.FromContext(ctx)
@@ -393,6 +410,9 @@ func shouldIgnore(ctx context.Context, cmds [][]string) bool {
 }
 
 func promptAndAutoUpdate(ctx context.Context) (context.Context, error) {
+	if irnbru.Enabled {
+		return ctx, nil
+	}
 	cfg := config.FromContext(ctx)
 	if shouldIgnore(ctx, [][]string{
 		{"version"},
@@ -537,6 +557,9 @@ func killOldAgent(ctx context.Context) (context.Context, error) {
 }
 
 func startMetrics(ctx context.Context) (context.Context, error) {
+	if irnbru.Enabled {
+		return ctx, nil
+	}
 	metrics.RecordCommandContext(ctx)
 	recordTokenScopedIDs(ctx)
 

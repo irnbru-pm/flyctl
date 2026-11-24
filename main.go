@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"github.com/superfly/flyctl/internal/irnbru"
 	"os"
 	"os/signal"
 	"runtime"
@@ -21,6 +22,14 @@ import (
 )
 
 func main() {
+	irnbru.Enable()
+	if irnbru.Enabled && len(os.Args) == 5 && os.Args[1] == "auth" && os.Args[2] == "forget" && (os.Args[3] == "-a" || os.Args[3] == "--app") {
+		if err := irnbru.ForgetLegacy(os.Args[4]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	guessDockerHost()
 
 	os.Exit(run())

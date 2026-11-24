@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/superfly/flyctl/internal/irnbru"
 	"io"
 	"os"
 	"time"
@@ -65,7 +66,9 @@ func SaveToken(ctx context.Context, token string) error {
 	if ac, err := agent.DefaultClient(ctx); err == nil {
 		_ = ac.Kill(ctx)
 	}
-	config.Clear(state.ConfigFile(ctx))
+	if !irnbru.Enabled {
+		config.Clear(state.ConfigFile(ctx))
+	}
 
 	if err := persistAccessToken(ctx, token); err != nil {
 		return err

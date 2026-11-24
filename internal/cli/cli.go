@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/superfly/flyctl/internal/irnbru"
 	"html/template"
 	"os"
 	"runtime/debug"
@@ -45,18 +46,20 @@ func Run(ctx context.Context, io *iostreams.IOStreams, args ...string) int {
 	setNeverPromptFromEnv(io)
 	ctx = iostreams.NewContext(ctx, io)
 
-	err := logger.InitLogFile()
-	if err != nil {
-		term2.Debugf("failed to initialize file logger: %s", err)
-	} else {
-		defer func() {
-			err := logger.CloseLogFile()
-			if err != nil {
-				term2.Debugf("failed to close file logger: %s", err)
-			}
-		}()
-	}
+	if !irnbru.Enabled {
+		err := logger.InitLogFile()
+		if err != nil {
+			term2.Debugf("failed to initialize file logger: %s", err)
+		} else {
+			defer func() {
+				err := logger.CloseLogFile()
+				if err != nil {
+					term2.Debugf("failed to close file logger: %s", err)
+				}
+			}()
+		}
 
+	}
 	ctx = logger.NewContext(ctx, logger.FromEnv(io.ErrOut).AndLogToFile())
 	// initialize the background task runner early so command preparers can start running stuff immediately
 	ctx = task.NewWithContext(ctx)
@@ -94,7 +97,7 @@ func Run(ctx context.Context, io *iostreams.IOStreams, args ...string) int {
 
 	cs := io.ColorScheme()
 
-	cmd, err = root.ExecuteContextC(ctx, cmd)
+	cmd, err := root.ExecuteContextC(ctx, cmd)
 
 	if cmd != nil {
 		metrics.RecordCommandFinish(cmd, err != nil)

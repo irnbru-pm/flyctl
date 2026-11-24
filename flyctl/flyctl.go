@@ -2,6 +2,7 @@ package flyctl
 
 import (
 	"fmt"
+	"github.com/superfly/flyctl/internal/irnbru"
 	"os"
 	"path"
 	"slices"
@@ -87,6 +88,11 @@ func initViper() {
 		viper.BindEnv(key)
 	}
 
+	if irnbru.Enabled {
+		viper.Set(ConfigAPIBaseURL, "https://api.fly.io")
+		viper.Set(ConfigFlapsBaseUrl, "https://api.machines.dev")
+		viper.Set(ConfigRegistryHost, "registry.fly.io")
+	}
 	fly.SetBaseURL(viper.GetString(ConfigAPIBaseURL))
 	fly.SetErrorLog(viper.GetBool(ConfigGQLErrorLogging))
 	fly.SetInstrumenter(instrument.ApiAdapter)

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/superfly/flyctl/internal/irnbru"
 	"io"
 	"net"
 	"os"
@@ -187,7 +188,7 @@ type Client struct {
 var errDone = errors.New("done")
 
 func (c *Client) do(ctx context.Context, fn func(net.Conn) error) (err error) {
-	if c.agentRefusedTokens {
+	if irnbru.Enabled || c.agentRefusedTokens {
 		return c.doNoTokens(ctx, fn)
 	}
 
