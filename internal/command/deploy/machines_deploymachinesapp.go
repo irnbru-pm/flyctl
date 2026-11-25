@@ -18,6 +18,7 @@ import (
 	"github.com/avast/retry-go/v4"
 	"github.com/cenkalti/backoff/v5"
 	"github.com/miekg/dns"
+	"github.com/oklog/ulid/v2"
 	"github.com/samber/lo"
 	"github.com/sourcegraph/conc/pool"
 	fly "github.com/superfly/fly-go"
@@ -29,6 +30,7 @@ import (
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/machine"
+	"github.com/superfly/flyctl/internal/requestauth"
 	"github.com/superfly/flyctl/internal/statuslogger"
 	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/iostreams"
@@ -45,6 +47,7 @@ type ProcessGroupsDiff struct {
 }
 
 func (md *machineDeployment) DeployMachinesApp(ctx context.Context) error {
+	ctx = requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID))
 	ctx, span := tracing.GetTracer().Start(ctx, "deploy_machines")
 	defer span.End()
 
@@ -732,6 +735,13 @@ func (md *machineDeployment) updateExistingMachinesWRecovery(ctx context.Context
 			newMach.State = "replacing"
 		}
 		newMach.Config = e.launchInput.Config
+		if newMach.Config != nil {
+			config := *newMach.Config
+			config.Metadata = lo.Assign(config.Metadata, map[string]string{
+				deployUpdateIDMetadataKey: ulid.Make().String(),
+			})
+			newMach.Config = &config
+		}
 
 		return newMach
 	})
@@ -750,10 +760,9 @@ func (md *machineDeployment) updateExistingMachinesWRecovery(ctx context.Context
 		return md.updateUsingBlueGreenStrategy(ctx, updateEntries)
 	case "immediate":
 		return md.updateMachinesWRecovery(ctx, oldAppState, oldAppState, &newAppState, nil, updateMachineSettings{
-			pushForward:          true,
-			skipHealthChecks:     true,
-			skipSmokeChecks:      true,
-			skipLeaseAcquisition: false,
+			pushForward:      true,
+			skipHealthChecks: true,
+			skipSmokeChecks:  true,
 		})
 	case "canary":
 		// Prefer a started machine as the canary, otherwise take the first machine.
@@ -780,10 +789,9 @@ func (md *machineDeployment) updateExistingMachinesWRecovery(ctx context.Context
 		newCanaryAppState.Machines = []*fly.Machine{canaryMach}
 
 		if err := md.updateMachinesWRecovery(ctx, &canaryAppState, &canaryAppState, &newCanaryAppState, nil, updateMachineSettings{
-			pushForward:          true,
-			skipHealthChecks:     md.skipHealthChecks,
-			skipSmokeChecks:      md.skipSmokeChecks,
-			skipLeaseAcquisition: false,
+			pushForward:      true,
+			skipHealthChecks: md.skipHealthChecks,
+			skipSmokeChecks:  md.skipSmokeChecks,
 		}); err != nil {
 			return err
 		}
@@ -796,19 +804,17 @@ func (md *machineDeployment) updateExistingMachinesWRecovery(ctx context.Context
 		}
 
 		return md.updateMachinesWRecovery(ctx, oldAppState, refreshedState, &newAppState, nil, updateMachineSettings{
-			pushForward:          true,
-			skipHealthChecks:     md.skipHealthChecks,
-			skipSmokeChecks:      md.skipSmokeChecks,
-			skipLeaseAcquisition: false,
+			pushForward:      true,
+			skipHealthChecks: md.skipHealthChecks,
+			skipSmokeChecks:  md.skipSmokeChecks,
 		})
 	case "rolling":
 		fallthrough
 	default:
 		return md.updateMachinesWRecovery(ctx, oldAppState, oldAppState, &newAppState, nil, updateMachineSettings{
-			pushForward:          true,
-			skipHealthChecks:     md.skipHealthChecks,
-			skipSmokeChecks:      md.skipSmokeChecks,
-			skipLeaseAcquisition: false,
+			pushForward:      true,
+			skipHealthChecks: md.skipHealthChecks,
+			skipSmokeChecks:  md.skipSmokeChecks,
 		})
 	}
 }
@@ -1656,7 +1662,7 @@ func (md *machineDeployment) checkDNS(ctx context.Context) error {
 	defer cancel()
 
 	flapsClient := flapsutil.ClientFromContext(ctx)
-	ipRes, err := flapsClient.GetIPAssignments(ctx, md.appConfig.AppName)
+	ipRes, err := flapsClient.GetIPAssignments(requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID)), md.app.Name)
 	if err != nil {
 		tracing.RecordError(ctx, span, err, "failed to get ip addresses")
 
