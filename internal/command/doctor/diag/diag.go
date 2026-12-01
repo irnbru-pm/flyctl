@@ -30,14 +30,17 @@ var urlrx = regexp.MustCompile(`https://.*?/[0-9]+/([a-z0-9-]+).zip\\?`)
 
 func New() (cmd *cobra.Command) {
 	var (
-		short = `Send diagnostic information about your applications back to Fly.io.`
-		long  = `Send diagnostic information about your applications back to Fly.io,
-to help diagnose problems.
+		short = `Send diagnostic information to Fly.io support`
+		long  = `Collect diagnostics, upload them to Fly.io, and print a diagnostic code you
+can share with support. It uploads without asking for confirmation. Run it
+from the app's directory: without a fly.toml there, it stops unless --force
+is set.
 
-This command will collect some local system information and a few files
-that you'd be sending us anyways in order to deploy, notably any Dockerfiles
-you might have associated with this application.
-`
+The upload contains your flyctl config file minus lines containing tokens
+or "private", flyctl agent logs minus lines containing "private" or
+"password", the flyctl version, and whether local Docker is reachable. It also has
+fly.toml and Dockerfile from the working directory when they exist (even with
+--config), and the directory's total size when there's a fly.toml.`
 	)
 
 	cmd = command.New("diag", short, long, Run,
@@ -132,6 +135,10 @@ add the --force flag to send us best-effort diagnostics.`)
 		return fmt.Errorf("put archive to doctor URL: %w", err)
 	}
 	defer res.Body.Close()
+
+	if res.StatusCode < 200 || res.StatusCode > 299 {
+		return fmt.Errorf("put archive to doctor URL: unexpected status %s", res.Status)
+	}
 
 	fmt.Printf("\nYour Diagnostic Code (safe to share): %s\n", m[1])
 
