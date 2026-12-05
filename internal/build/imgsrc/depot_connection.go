@@ -7,14 +7,17 @@ import (
 	"strings"
 	"time"
 
-	depotmachine "github.com/depot/depot-go/machine"
 	"github.com/moby/buildkit/client"
 	"github.com/superfly/flyctl/internal/uiex"
 )
 
-// Keep SDK client/TLS/Release ownership and the one-second readiness retry.
-// Unlike Connect, retain the last completed error when cancellation wins.
-func connectDepotSDK(ctx context.Context, machine *depotmachine.Machine, meta *uiex.BuilderMeta) (c *client.Client, hostname string, err error) {
+// Keep the one-second readiness retry and retain the last completed error when
+// cancellation wins.
+func connectDepotSDK(ctx context.Context, getClient func(context.Context) (*client.Client, error), meta *uiex.BuilderMeta) (c *client.Client, hostname string, err error) {
+	return connectDepotSDKWithRetry(ctx, getClient, meta, time.Second)
+}
+
+func connectDepotSDKWithRetry(ctx context.Context, getClient func(context.Context) (*client.Client, error), meta *uiex.BuilderMeta, retryDelay time.Duration) (c *client.Client, hostname string, err error) {
 	var last error
 	defer func() {
 		meta.DepotConnectionStage = depotConnectionStage(last)
@@ -35,24 +38,38 @@ func connectDepotSDK(ctx context.Context, machine *depotmachine.Machine, meta *u
 			return nil, "", fmt.Errorf("%w: %w", ctx.Err(), last)
 		}
 		// Keep the hostname from the readiness probe to avoid another ListWorkers after Solve.
-		c, err = machine.Client(ctx)
+		c, err = getClient(ctx)
 		if err == nil {
 			hostname, err = workerHostname(ctx, c)
 		}
 		if err == nil {
 			return c, hostname, nil
 		}
+		if isDepotUnknownAuthorityHandshake(err) {
+			last = err
+			return nil, "", err
+		}
 		// A terminal context-only error must not erase an earlier observation.
 		if last == nil || !contextEnded(ctx) || depotConnectionStage(err) != "connecting" {
 			last = err
 		}
-		timer := time.NewTimer(time.Second)
+		timer := time.NewTimer(retryDelay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 		case <-timer.C:
 		}
 	}
+}
+
+func isDepotUnknownAuthorityHandshake(err error) bool {
+	if err == nil {
+		return false
+	}
+	text := err.Error()
+
+	return strings.Contains(text, "transport: authentication handshake failed:") &&
+		strings.Contains(text, "x509: certificate signed by unknown authority")
 }
 
 // contextEnded also treats a passed deadline as ended. gRPC labels an RPC that
