@@ -177,6 +177,9 @@ func depotBuildAttempt(ctx context.Context, streams *iostreams.IOStreams, opts I
 	defer cancelFinish()
 	buildkit, build, buildErr := initBuilder(provisionCtx, finishCtx, buildState, opts.AppName, streams, scope)
 	if build != nil {
+		if build.ID != "" {
+			span.SetAttributes(attribute.String("depot.build.id", build.ID))
+		}
 		defer func() {
 			timer := time.AfterFunc(10*time.Second, cancelFinish)
 			defer timer.Stop()
@@ -190,6 +193,9 @@ func depotBuildAttempt(ctx context.Context, streams *iostreams.IOStreams, opts I
 	defer buildkit.release()
 
 	recordDepotAcquisition(buildState.BuilderMeta, buildkit.machine.ServerName)
+	if workerID := buildState.BuilderMeta.DepotAcquisitionTarget; workerID != "" {
+		span.SetAttributes(attribute.String("depot.worker.id", workerID))
+	}
 
 	span.AddEvent("connecting to buildkit")
 	var buildkitClient *client.Client
@@ -229,8 +235,31 @@ func isDepotConnectionLoss(err error) bool {
 		return false
 	}
 
-	return st.Code() == codes.Unavailable && st.Message() == "error reading from server: EOF" ||
+	return st.Code() == codes.Unavailable && isDepotStatusConnectionLoss(st.Message()) ||
 		st.Code() == codes.Canceled && strings.HasSuffix(st.Message(), ": Canceled: grpc: the client connection is closing")
+}
+
+func isDepotStatusConnectionLoss(message string) bool {
+	if message == "error reading from server: EOF" {
+		return true
+	}
+	if !strings.HasPrefix(message, "error reading from server: read tcp ") {
+		return false
+	}
+
+	for _, suffix := range []string{
+		": read: operation timed out",
+		": read: connection timed out",
+		": read: connection reset by peer",
+		": wsarecv: An existing connection was forcibly closed by the remote host.",
+		": wsarecv: A connection attempt failed because the connected party did not properly respond after a period of time, or established connection failed because connected host has failed to respond.",
+	} {
+		if strings.HasSuffix(message, suffix) {
+			return true
+		}
+	}
+
+	return false
 }
 
 var depotMachineID = regexp.MustCompile(`^[0-9a-f]{14}$`)
