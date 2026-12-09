@@ -265,6 +265,7 @@ func (*dockerfileBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 	if buildkitEnabled {
 		imageID, err = runBuildKitBuild(ctx, docker, opts, dockerfile, buildArgs, dockerFactory.IsRemote() && !dockerFactory.usedWireguard)
 		if err != nil {
+			err = withBuilderCacheRecoveryAdvice(err, dockerFactory.usesRecreatableBuilder())
 			if dockerFactory.IsRemote() {
 				metrics.SendNoData(ctx, "remote_builder_failure")
 			}
@@ -489,7 +490,7 @@ func runBuildKitBuild(ctx context.Context, docker *dockerclient.Client, opts Ima
 	dialer := func(ctx context.Context, _ string) (net.Conn, error) {
 		return dialDockerBuildkit(ctx, docker, opts.AppName, builderPassword)
 	}
-	bc, err := client.New(ctx, "", client.WithContextDialer(dialer))
+	bc, err := client.New(buildkitTracingContext(ctx), "", client.WithContextDialer(dialer))
 	if err != nil {
 		return "", err
 	}
