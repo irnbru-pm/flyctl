@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/superfly/flyctl/internal/irnbru"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -37,6 +36,7 @@ import (
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flag/flagnames"
 	"github.com/superfly/flyctl/internal/incidents"
+	"github.com/superfly/flyctl/internal/irnbru"
 	"github.com/superfly/flyctl/internal/logger"
 	"github.com/superfly/flyctl/internal/metrics"
 	"github.com/superfly/flyctl/internal/state"
@@ -52,6 +52,8 @@ type Runner func(context.Context) error
 const (
 	// TokenTimeout defines how long a login session is valid before requiring re-authentication
 	TokenTimeout = 30 * 24 * time.Hour // 30 days
+
+	spritesCreateWorkflow = "cmd.sprites.create"
 )
 
 func New(usage, short, long string, fn Runner, p ...preparers.Preparer) *cobra.Command {
@@ -109,7 +111,7 @@ func newRunE(fn Runner, preparers ...preparers.Preparer) func(*cobra.Command, []
 		return nil
 	}
 
-	return func(cmd *cobra.Command, _ []string) (err error) {
+	return func(cmd *cobra.Command, _ []string) error {
 		if irnbru.Enabled {
 			irnbru.SelectCommand(cmd.CommandPath())
 			switch cmd.CommandPath() {
@@ -119,74 +121,75 @@ func newRunE(fn Runner, preparers ...preparers.Preparer) func(*cobra.Command, []
 			if cmd.Flags().Changed("access-token") && (cmd.CommandPath() == "flyctl auth login" || cmd.CommandPath() == "flyctl auth logout" || cmd.CommandPath() == "flyctl auth signup") {
 				return fmt.Errorf("omit the inline token when changing a managed login")
 			}
-
 		}
 		ctx, inheritedTrace := tracing.ExtractProcessContext(cmd.Context())
 		ctx = NewContext(ctx, cmd)
 		ctx = flag.NewContext(ctx, cmd.Flags())
 
-		// run the common preparers
-		if ctx, err = prepare(ctx, commonPreparers...); err != nil {
-			return
+		ctx, err := prepare(ctx, commonPreparers...)
+		if err != nil {
+			return err
 		}
 
-		// run the preparers that perform or require authorization
-		if ctx, err = prepare(ctx, authPreparers...); err != nil {
-			return
+		// Config supplies the export credential. Start observing create before
+		// checking the login or resolving the Sprites token.
+		if workflowCommand(cmd) == spritesCreateWorkflow {
+			if inheritedTrace {
+				ctx = tracing.WithDeployTrace(ctx)
+			}
+			return tracing.RunWorkflow(ctx, spritesCreateWorkflow, "", func(ctx context.Context) error {
+				return runPreparedCommand(ctx, fn, preparers)
+			})
 		}
 
-		// run the preparers specific to the command
-		if ctx, err = prepare(ctx, preparers...); err != nil {
-			return
-		}
-
-		// start task manager using the prepared context
-		task.FromContext(ctx).Start(ctx)
-
-		sendOsMetric(ctx, "started")
-		task.FromContext(ctx).RunFinalizer(func(ctx context.Context) {
-			io := iostreams.FromContext(ctx)
-
-			if !metrics.IsFlushMetricsDisabled(ctx) {
-				err := metrics.FlushMetrics(ctx)
-				if err != nil {
-					fmt.Fprintln(io.ErrOut, "Error spawning metrics process: ", err)
+		return runPreparedCommand(ctx, func(ctx context.Context) error {
+			workflow := workflowCommand(cmd)
+			if inheritedTrace {
+				ctx = tracing.WithDeployTrace(ctx)
+				// These commands (and the subprocess runner) own their trace provider.
+				commandPath := strings.TrimPrefix(cmd.CommandPath(), cmd.Root().Name()+" ")
+				switch commandPath {
+				case "deploy", "launch", "trace run":
+				default:
+					if workflow == "" {
+						workflow = "cmd." + strings.ReplaceAll(commandPath, " ", ".")
+					}
 				}
 			}
-		})
 
-		defer func() {
-			if err == nil {
-				sendOsMetric(ctx, "successful")
+			if workflow != "" {
+				return tracing.RunWorkflow(ctx, workflow, appconfig.NameFromContext(ctx), fn)
 			}
-		}()
 
-		// run the command
-		workflow := workflowCommand(cmd)
-		if inheritedTrace {
-			ctx = tracing.WithDeployTrace(ctx)
-			// These commands (and the subprocess runner) own their trace provider.
-			commandPath := strings.TrimPrefix(cmd.CommandPath(), cmd.Root().Name()+" ")
-			switch commandPath {
-			case "deploy", "launch", "trace run":
-			default:
-				if workflow == "" {
-					workflow = "cmd." + strings.ReplaceAll(commandPath, " ", ".")
-				}
-			}
-		}
-		if workflow != "" {
-			err = tracing.RunWorkflow(ctx, workflow, appconfig.NameFromContext(ctx), fn)
-		} else {
-			err = fn(ctx)
-		}
-		if err == nil {
-			// and finally, run the finalizer
-			finalize(ctx)
-		}
+			return fn(ctx)
+		}, preparers)
+	}
+}
 
+func runPreparedCommand(ctx context.Context, run Runner, preparers []preparers.Preparer) (err error) {
+	if ctx, err = prepare(ctx, authPreparers...); err != nil {
 		return
 	}
+	if ctx, err = prepare(ctx, preparers...); err != nil {
+		return
+	}
+
+	task.FromContext(ctx).Start(ctx)
+	sendOsMetric(ctx, "started")
+	task.FromContext(ctx).RunFinalizer(func(ctx context.Context) {
+		if !metrics.IsFlushMetricsDisabled(ctx) {
+			if err := metrics.FlushMetrics(ctx); err != nil {
+				fmt.Fprintln(iostreams.FromContext(ctx).ErrOut, "Error spawning metrics process: ", err)
+			}
+		}
+	})
+
+	if err = run(ctx); err == nil {
+		finalize(ctx)
+		sendOsMetric(ctx, "successful")
+	}
+
+	return err
 }
 
 func prepare(parent context.Context, preparers ...preparers.Preparer) (ctx context.Context, err error) {
@@ -678,6 +681,9 @@ func hasExternallySuppliedToken(ctx context.Context) bool {
 	if env.First(config.AccessTokenEnvKey, config.APITokenEnvKey) != "" {
 		return true
 	}
+	if config.AccessTokenFromFile(ctx) {
+		return true
+	}
 
 	return flag.GetString(ctx, flagnames.AccessToken) != ""
 }
@@ -1061,6 +1067,8 @@ func workflowCommand(cmd *cobra.Command) string {
 		return ""
 	}
 	switch cmd.Parent().Name() + " " + cmd.Name() {
+	case "sprites create":
+		return spritesCreateWorkflow
 	case "apps create":
 		return "cmd.apps.create"
 	case "apps destroy":
