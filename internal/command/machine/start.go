@@ -81,7 +81,13 @@ func runMachineStart(ctx context.Context) (err error) {
 	}
 	var pending []pendingStart
 	err = func() error {
-		leased, release, err := mach.AcquireLeases(ctx, appName, machines)
+		var leased []*fly.Machine
+		var release func()
+		err := tracing.WorkflowPhaseWithCode(ctx, "acquire_leases", tracing.WorkflowErrorMachineLease, func(ctx context.Context) error {
+			var err error
+			leased, release, err = mach.AcquireLeases(ctx, appName, machines)
+			return err
+		})
 		defer release()
 		if err != nil {
 			return err
@@ -371,8 +377,12 @@ func startAlreadyInProgress(err error) bool {
 
 func startTimedOutWhileStarting(err error) bool {
 	var apiErr *flaps.FlapsError
-	return errors.As(err, &apiErr) && apiErr.ResponseStatusCode == http.StatusRequestTimeout &&
-		apiErr.Error() == "deadline_exceeded: machine still starting"
+	if !errors.As(err, &apiErr) || apiErr.ResponseStatusCode != http.StatusRequestTimeout {
+		return false
+	}
+
+	return apiErr.Error() == "deadline_exceeded: machine still starting" ||
+		apiErr.Error() == "deadline_exceeded: failed to wait for machine to be started"
 }
 
 func startRefusedWhileStopping(err error) bool {
@@ -404,7 +414,7 @@ func Start(ctx context.Context, appName string, machine *fly.Machine) (err error
 	if err != nil {
 		// TODO(dov): just do the clone
 		switch {
-		case strings.Contains(err.Error(), " for machine"):
+		case !startTimedOutWhileStarting(err) && strings.Contains(err.Error(), " for machine"):
 			return fmt.Errorf("could not start machine due to lack of capacity. Try 'flyctl machine clone %s -a %s'", machine.ID, appconfig.NameFromContext(ctx))
 		default:
 			if err := rewriteMachineNotFoundErrors(ctx, err, machine.ID); err != nil {

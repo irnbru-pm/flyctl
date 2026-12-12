@@ -715,7 +715,7 @@ func (md *machineDeployment) updateExistingMachines(ctx context.Context, updateE
 		return nil
 	}
 
-	if err := md.machineSet.AcquireLeases(ctx, md.leaseTimeout); err != nil {
+	if err := md.acquireExistingMachineLeases(ctx); err != nil {
 		tracing.RecordError(ctx, span, err, "failed to acquire lease")
 
 		return err
@@ -792,7 +792,7 @@ func (md *machineDeployment) updateExistingMachinesWRecovery(ctx context.Context
 
 	switch md.strategy {
 	case "bluegreen":
-		if err := md.machineSet.AcquireLeases(ctx, md.leaseTimeout); err != nil {
+		if err := md.acquireExistingMachineLeases(ctx); err != nil {
 			tracing.RecordError(ctx, span, err, "failed to acquire lease")
 
 			return err
@@ -863,13 +863,22 @@ func (md *machineDeployment) updateExistingMachinesWRecovery(ctx context.Context
 	}
 }
 
+func (md *machineDeployment) acquireExistingMachineLeases(ctx context.Context) error {
+	err := md.machineSet.AcquireLeases(ctx, md.leaseTimeout)
+	if md.strategy == "bluegreen" && isMissingLeaseTarget(err) {
+		return flyerr.WithSuggestion(err, "A Machine in the bluegreen deployment plan could not be found. Run fly deploy again to build a fresh plan.")
+	}
+
+	return err
+}
+
 func (md *machineDeployment) updateUsingBlueGreenStrategy(ctx context.Context, updateEntries []*machineUpdateEntry) error {
 	bg := BlueGreenStrategy(md, updateEntries)
 	if err := bg.Deploy(ctx); err != nil {
 		if rollbackErr := bg.Rollback(ctx, err); rollbackErr != nil {
-			fmt.Fprintf(md.io.ErrOut, "Error in rollback: %s\n", rollbackErr)
+			fmt.Fprintf(md.io.ErrOut, "Rollback incomplete: %s\n", rollbackErr)
 
-			return rollbackErr
+			return err
 		}
 
 		return suggestChangeWaitTimeout(err, "wait-timeout")
