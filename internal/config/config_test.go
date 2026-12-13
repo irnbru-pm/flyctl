@@ -177,6 +177,7 @@ func TestAccessTokenFileOverridesEnvironmentAndIsConsumed(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "handoff-token", cfg.Tokens.GraphQL())
 	assert.True(t, cfg.AccessTokenFromFile())
+	assert.Equal(t, "token file", cfg.accessTokenSource)
 	_, ok := os.LookupEnv(InternalAccessTokenFileEnvKey)
 	assert.False(t, ok)
 	_, err = os.Stat(tokenPath)
@@ -195,6 +196,7 @@ func TestAccessTokenFlagOverridesTokenFile(t *testing.T) {
 	cfg, err := Load(ctx, filepath.Join(dir, FileName))
 	require.NoError(t, err)
 	assert.Equal(t, "flag-token", cfg.Tokens.GraphQL())
+	assert.Equal(t, "--access-token", cfg.accessTokenSource)
 }
 
 func TestManagedConfigKeepsExplicitAccessTokenHandoff(t *testing.T) {
