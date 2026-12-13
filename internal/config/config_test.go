@@ -213,8 +213,31 @@ func TestManagedConfigKeepsExplicitAccessTokenHandoff(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "handoff-token", cfg.Tokens.GraphQL())
 	assert.True(t, cfg.AccessTokenFromFile())
+	assert.Equal(t, "token file", cfg.accessTokenSource)
 	_, err = os.Stat(tokenPath)
 	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestManagedMCPMigrationLoadsNoLogin(t *testing.T) {
+	previous := irnbru.Enabled
+	irnbru.Enabled = true
+	irnbru.SelectCommand("flyctl mcp migrate")
+	t.Cleanup(func() {
+		irnbru.Enabled = previous
+		irnbru.SelectCommand("flyctl")
+	})
+	t.Setenv(AccessTokenEnvKey, "")
+	t.Setenv(APITokenEnvKey, "")
+	t.Setenv(InternalAccessTokenFileEnvKey, "")
+	path := filepath.Join(t.TempDir(), FileName)
+	require.NoError(t, os.WriteFile(path, []byte("access_token: saved-fixture\n"), 0o600))
+	require.False(t, irnbru.NeedsSession())
+
+	ctx := flagctx.NewContext(context.Background(), pflag.NewFlagSet("test", pflag.ContinueOnError))
+	cfg, err := Load(ctx, path)
+	require.NoError(t, err)
+	assert.Empty(t, cfg.Tokens.GraphQL())
+	assert.Empty(t, cfg.accessTokenSource)
 }
 
 func TestMissingAccessTokenFileFailsAfterClearingHandoff(t *testing.T) {

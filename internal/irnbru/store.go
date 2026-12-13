@@ -21,7 +21,7 @@ var commandPath string
 func SelectCommand(path string) {
 	commandPath = path
 	switch path {
-	case "flyctl", "flyctl auth login", "flyctl auth signup", "flyctl version", "flyctl platform status", "flyctl agent ping", "flyctl agent stop", "flyctl agent run", "flyctl mcp list", "flyctl mcp inspect", "flyctl mcp proxy", "flyctl mcp wrap":
+	case "flyctl", "flyctl auth login", "flyctl auth signup", "flyctl version", "flyctl platform status", "flyctl agent ping", "flyctl agent stop", "flyctl agent run", "flyctl mcp list", "flyctl mcp inspect", "flyctl mcp migrate", "flyctl mcp proxy", "flyctl mcp wrap":
 		needsSession = false
 	default:
 		needsSession = true

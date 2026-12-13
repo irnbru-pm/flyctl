@@ -166,6 +166,7 @@ func Load(ctx context.Context, path string) (*Config, error) {
 			return cfg, nil
 		}
 		cfg.Tokens = new(tokens.Tokens)
+		cfg.accessTokenSource = ""
 		if !irnbru.NeedsSession() {
 			return cfg, nil
 		}
@@ -174,6 +175,9 @@ func Load(ctx context.Context, path string) (*Config, error) {
 			return nil, err
 		}
 		cfg.Tokens = tokens.ParseFromFile(session, path)
+		if session != "" {
+			cfg.accessTokenSource = "saved login"
+		}
 	}
 	return cfg, nil
 }
