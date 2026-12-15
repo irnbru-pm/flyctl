@@ -218,7 +218,7 @@ func buildManifest(ctx context.Context, parentConfig *appconfig.Config, recovera
 	//       understand the "compute" field. We want to move towards supporting the
 	//       full compute definition at some point.
 	appConfig.Compute = compute
-	fakeDefaultMachine, err := appConfig.ToMachineConfig(appConfig.DefaultProcessName(), nil)
+	fakeDefaultMachine, err := appConfig.PreviewMachineConfig(ctx, appConfig.DefaultProcessName())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -310,8 +310,13 @@ func buildManifest(ctx context.Context, parentConfig *appconfig.Config, recovera
 				// TODO
 			}
 		}
-		// Force Postgres provisioning if --db flag is set
-		dbFlag := flag.GetString(ctx, "db")
+		// Force Postgres provisioning if --db flag is set. Values like
+		// --db=false normalize to "" and don't force anything; unrecognized
+		// values were already rejected by validatePostgresFlags.
+		dbFlag, dbFlagOK := plan.NormalizeDBFlag(flag.GetString(ctx, "db"))
+		if !dbFlagOK {
+			return nil, nil, fmt.Errorf("invalid value %q for --db flag", flag.GetString(ctx, "db"))
+		}
 		if dbFlag != "" {
 			lp.Postgres, err = plan.DefaultPostgres(ctx, lp, mpgEnabled)
 			if err != nil {
