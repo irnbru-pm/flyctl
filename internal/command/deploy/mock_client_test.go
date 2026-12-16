@@ -351,6 +351,10 @@ func (m *mockFlapsClient) GetPlacements(ctx context.Context, req *flaps.GetPlace
 	return nil, fmt.Errorf("failed to get placements")
 }
 
+func (m *mockFlapsClient) GetMachineVersion(ctx context.Context, appName, machineID, version string, out any) error {
+	return fmt.Errorf("not implemented")
+}
+
 func (m *mockFlapsClient) GetProcesses(ctx context.Context, appName, machineID string) (fly.MachinePsResponse, error) {
 	m.mu.Lock()
 	fn := m.GetProcessesFunc
@@ -447,6 +451,8 @@ func (m *mockFlapsClient) Launch(ctx context.Context, appName string, builder fl
 
 	if m.launchSilentSuccessFailures > 0 {
 		m.launchSilentSuccessFailures--
+		created.Version = fmt.Sprintf("v%d", m.nextMachineID)
+		created.Cordoned = builder.SkipServiceRegistration
 
 		// Simulate a 408: the machine was committed on the mock side but the
 		// caller sees a transient error. The idempotency lookup should find
@@ -696,4 +702,8 @@ func (m *mockFlapsClient) Wait(ctx context.Context, appName string, machineID st
 
 func (m *mockFlapsClient) WaitForApp(ctx context.Context, name string) error {
 	return fmt.Errorf("failed to wait for app %s", name)
+}
+
+func (m *mockFlapsClient) UpdateCertificate(ctx context.Context, appName, hostname string, req fly.UpdateCertificateRequest) (*fly.CertificateDetailResponse, error) {
+	return nil, fmt.Errorf("not implemented")
 }
