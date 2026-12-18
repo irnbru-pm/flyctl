@@ -404,15 +404,17 @@ func (f *FlyctlTestEnv) randomAppName() string {
 	return randomName(f, prefix)
 }
 
+const cleanupProbeTimeout = 15 * time.Second
+
 func (f *FlyctlTestEnv) CreateRandomAppName() string {
 	appName := f.randomAppName()
 	f.Cleanup(func() {
 		// Allow the two-minute delete plus setup. Leave time for a
 		// read if the CLI fails without confirming deletion.
 		budget := f.commandBudget(defaultFlyctlCommandTimeout, 2*time.Second)
-		probe := min(10*time.Second, budget/5)
+		probe := min(cleanupProbeTimeout, budget/5)
 		if err := f.destroyApp(appName, min(150*time.Second, budget-probe)); err != nil {
-			if err := f.checkAppAbsent(appName, err); err != nil {
+			if err := f.checkAppAbsent(appName, err, true); err != nil {
 				f.t.Error(err)
 			}
 		}
@@ -449,30 +451,45 @@ func (f *FlyctlTestEnv) destroyApp(app string, limit time.Duration) error {
 	return fmt.Errorf("cleanup of %s exited %d after %s: %s", app, res.ExitCode(), res.duration.Round(time.Millisecond), res.StdErrString())
 }
 
-// A random name may never have been created, or a delete may have succeeded
-// without a response. Check the exact name once, never replay the delete.
-// Keep known Postgres creates strict: the app may still be propagating.
-func (f *FlyctlTestEnv) checkAppAbsent(app string, cleanupErr error) error {
-	probe := f.commandBudget(10*time.Second, 2*time.Second)
+// Check the exact random name after losing a create or delete response.
+// Never replay a delete or accept a taken name as a successful create.
+func (f *FlyctlTestEnv) checkAppAbsent(app string, commandErr error, retryTimeout bool) error {
+	limit := 10 * time.Second
+	if retryTimeout {
+		limit = cleanupProbeTimeout
+	}
+	probe := f.commandBudget(limit, 2*time.Second)
 	// The CLI runs with an isolated environment. Never send its token to
 	// an endpoint inherited only by the parent test process.
 	if probe <= 0 || f.env["FLY_ACCESS_TOKEN"] == "" || os.Getenv("FLY_FLAPS_BASE_URL") != f.env["FLY_FLAPS_BASE_URL"] {
-		return cleanupErr
+		return commandErr
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), probe)
 	defer cancel()
 	client, err := flaps.NewWithOptions(ctx, flaps.NewClientOpts{Tokens: tokens.Parse(f.env["FLY_ACCESS_TOKEN"])})
 	if err != nil {
-		return fmt.Errorf("%w; checking app: %v", cleanupErr, err)
+		return fmt.Errorf("%w; checking app: %v", commandErr, err)
 	}
-	available, err := client.AppNameAvailable(ctx, app)
+	// A stalled lookup can return "request canceled" even when the probe
+	// timed out. Use the actual deadline and retry only the read, never
+	// the delete. Keep a single lookup before retrying app creation.
+	first := ctx
+	if retryTimeout {
+		var stop context.CancelFunc
+		first, stop = context.WithTimeout(ctx, probe*2/3)
+		defer stop()
+	}
+	available, err := client.AppNameAvailable(first, app)
+	if retryTimeout && err != nil && first.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+		available, err = client.AppNameAvailable(ctx, app)
+	}
 	if err != nil {
-		return fmt.Errorf("%w; checking app: %v", cleanupErr, err)
+		return fmt.Errorf("%w; checking app: %v", commandErr, err)
 	}
 	if !available {
-		return fmt.Errorf("%w; app name is still taken", cleanupErr)
+		return fmt.Errorf("%w; app name is still taken", commandErr)
 	}
-	f.Logf("confirmed %s is absent after failed cleanup command", app)
+	f.Logf("confirmed %s is absent", app)
 
 	return nil
 }
@@ -496,30 +513,35 @@ func (f *FlyctlTestEnv) CreateRandomSpriteName() string {
 
 func (f *FlyctlTestEnv) CreateRandomAppMachines() string {
 	appName := f.CreateRandomAppName()
+	f.createAppMachines(appName, 5*time.Second).AssertSuccessfulExit()
+	return appName
+}
 
-	// Retry app creation to handle intermittent authorization issues
-	// Related to LimitedAccessTokenConnection latency
+func (f *FlyctlTestEnv) createAppMachines(appName string, delay time.Duration) *FlyctlResult {
 	const maxAttempts = 3
-	var result *FlyctlResult
-	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		result = f.FlyAllowExitFailure("apps create %s --org %s --machines", appName, f.orgSlug)
-		if result.ExitCode() == 0 {
-			break
+	for attempt := 1; ; attempt++ {
+		result := f.FlyAllowExitFailure("apps create %s --org %s --machines", appName, f.orgSlug)
+		if result.ExitCode() == 0 || attempt == maxAttempts {
+			return result
 		}
 
-		// Allow retry for authorization errors (LimitedAccessTokenConnection latency)
 		stderr := result.StdErrString()
-		if !strings.Contains(stderr, "Not authorized") && !strings.Contains(stderr, "LimitedAccessTokenConnection") {
-			result.AssertSuccessfulExit()
+		// A stream reset can arrive after the server committed the create.
+		// Give it time to propagate, then retry only the same, still-free name.
+		reset := strings.Contains(stderr, `/v1/apps?wait=true": stream error: stream ID `) &&
+			strings.Contains(stderr, "; INTERNAL_ERROR; received from peer")
+		if !reset && !strings.Contains(stderr, "Not authorized") && !strings.Contains(stderr, "LimitedAccessTokenConnection") {
+			return result
 		}
 
-		if attempt < maxAttempts {
-			time.Sleep(5 * time.Second)
+		time.Sleep(delay)
+		if reset {
+			if err := f.checkAppAbsent(appName, errors.New("app create response lost"), false); err != nil {
+				f.Logf("cannot retry creation of %s: %v", appName, err)
+				return result
+			}
 		}
 	}
-	result.AssertSuccessfulExit()
-
-	return appName
 }
 
 func (f *FlyctlTestEnv) MachinesList(appName string) []*fly.Machine {

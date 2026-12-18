@@ -13,13 +13,16 @@ import (
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/helpers"
 	"github.com/superfly/flyctl/internal/appconfig"
+	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/sentry"
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/iostreams"
 )
 
 type DeployManifest struct {
 	AppName               string
+	DetectedComposeFile   string                    `json:"detected_compose_file,omitempty"`
 	StoredRelease         bool                      `json:"stored_release,omitempty"`
 	Config                *appconfig.Config         `json:"config"`
 	DeploymentImage       string                    `json:"deployment_image,omitempty"`
@@ -99,8 +102,12 @@ func manifestFromReader(r io.Reader) (*DeployManifest, error) {
 		return nil, err
 	}
 
-	if manifest.StoredRelease && manifest.Config != nil {
-		manifest.Config.MarkStoredRelease()
+	if manifest.Config != nil {
+		if manifest.StoredRelease {
+			manifest.Config.MarkStoredRelease()
+		} else {
+			manifest.Config.DetectedComposeFile = manifest.DetectedComposeFile
+		}
 	}
 
 	return manifest, nil
@@ -118,7 +125,16 @@ func manifestFromFile(filename string) (*DeployManifest, error) {
 	return manifestFromReader(file)
 }
 
-func (m *DeployManifest) Encode(w io.Writer) error {
+func (m DeployManifest) Encode(w io.Writer) error {
+	// The original fly.toml path isn't serialized. Resume with the same
+	// Compose file even if another candidate appears or this one disappears.
+	if cfg := m.Config; cfg != nil && !m.StoredRelease && cfg.Build != nil && cfg.Build.Compose != nil && cfg.Build.Compose.File == "" {
+		path, err := cfg.DetectComposeFile()
+		if err != nil {
+			return err
+		}
+		m.DetectedComposeFile = path
+	}
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 
@@ -156,12 +172,11 @@ func deployFromManifest(ctx context.Context, manifest *DeployManifest) (err erro
 
 	fmt.Fprintf(io.Out, "Resuming %s deploy from manifest\n", manifest.AppName)
 
-	flapsClient := flapsutil.ClientFromContext(ctx)
-	app, err := flapsClient.GetApp(ctx, manifest.AppName)
+	app, err := flapsutil.GetInitialApp(tracing.WithHTTPAttemptCounter(ctx), manifest.AppName)
 	if err != nil {
 		sentry.CaptureException(err, sentry.WithTraceID(ctx))
 
-		return err
+		return command.WithLookupTimeout(ctx, "app", err)
 	}
 
 	recordDeployIdentity(ctx, app)

@@ -19,6 +19,45 @@ import (
 	"github.com/superfly/flyctl/internal/flyerr"
 )
 
+// Ensure a reset during app creation only retries the same name after a confirmed 404.
+func TestAppCreateStreamReset(t *testing.T) {
+	for _, tc := range []struct {
+		status, attempts, exit int
+	}{
+		{http.StatusNotFound, 2, 0},
+		{http.StatusOK, 1, 1},
+		{http.StatusForbidden, 1, 1},
+		{http.StatusUnauthorized, 1, 1},
+	} {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "GET" || r.URL.Path != "/v1/apps/test-app" {
+					t.Errorf("unexpected probe: %s %s", r.Method, r.URL.Path)
+				}
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, `{"name":"test-app"}`)
+			}))
+			defer server.Close()
+			t.Setenv("FLY_FLAPS_BASE_URL", server.URL)
+			bin := filepath.Join(t.TempDir(), "fly")
+			require.NoError(t, os.WriteFile(bin, []byte(`#!/bin/sh
+[ "$*" = "apps create test-app --org test-org --machines" ] || exit 2
+[ -f attempted ] && exit 0
+echo 'Error: Post "https://api.machines.dev/v1/apps?wait=true": stream error: stream ID 1; INTERNAL_ERROR; received from peer' >&2
+echo yes > attempted
+exit 1
+`), 0700))
+			f := newLocalEnv(t, bin)
+			f.orgSlug = "test-org"
+			f.Setenv("FLY_FLAPS_BASE_URL", server.URL)
+			f.Setenv("FLY_ACCESS_TOKEN", "fake")
+			result := f.createAppMachines("test-app", 0)
+			require.Equal(t, tc.exit, result.ExitCode())
+			require.Len(t, f.history.snapshot(), tc.attempts)
+		})
+	}
+}
+
 func TestAppCleanupReportsTimeoutBeforePackageDeadline(t *testing.T) {
 	const fakeFlyEnv = "FLY_PREFLIGHT_FAKE_CLEANUP_BINARY"
 	if fakeFly := os.Getenv(fakeFlyEnv); fakeFly != "" {
@@ -27,7 +66,10 @@ func TestAppCleanupReportsTimeoutBeforePackageDeadline(t *testing.T) {
 		f.Setenv("FLY_FLAPS_BASE_URL", os.Getenv("FLY_FLAPS_BASE_URL"))
 		f.Setenv("FLY_ACCESS_TOKEN", "fake")
 		t.Setenv("FLY_PREFLIGHT_TEST_APP_PREFIX", "preflight-cleanup-test")
-		t.Cleanup(func() { t.Log("remaining cleanup ran") })
+		t.Cleanup(func() {
+			require.Len(t, f.history.snapshot(), 1, "cleanup must not repeat the destroy")
+			t.Log("remaining cleanup ran")
+		})
 		f.CreateRandomAppName()
 		return
 	}
@@ -39,21 +81,30 @@ func TestAppCleanupReportsTimeoutBeforePackageDeadline(t *testing.T) {
 	for _, tc := range []struct {
 		name, shell, want string
 		status            int
+		stallFirst        bool
 	}{
-		{"success", "exit 0", "", 0},
-		{"stuck subprocess", "exec /bin/sleep 4", "command exceeded its deadline:", 200},
-		{"lost response", "exec /bin/sleep 4", "", 404},
-		{"CLI deadline", fmt.Sprintf("exit %d", flyerr.ExitCodeDeadlineExceeded), "app name is still taken", 403},
-		{"already gone", "exit 1", "", 404},
-		{"still exists", "exit 1", "app name is still taken", 200},
-		{"read failed", "exit 1", "checking app", 401},
+		{"success", "exit 0", "", 0, false},
+		{"stuck subprocess", "exec /bin/sleep 4", "command exceeded its deadline:", 200, false},
+		{"lost response", "exec /bin/sleep 4", "", 404, false},
+		{"CLI deadline", fmt.Sprintf("exit %d", flyerr.ExitCodeDeadlineExceeded), "app name is still taken", 403, false},
+		{"already gone", "exit 1", "", 404, false},
+		{"still exists", "exit 1", "app name is still taken", 200, false},
+		{"read failed", "exit 1", "checking app", 401, false},
+		{"probe timeout then gone", "exit 1", "", 404, true},
+		{"probe timeout then taken", "exit 1", "app name is still taken", 200, true},
+		{"probe timeout then unauthorized", "exit 1", "checking app", 401, true},
+		{"both probes time out", "exit 1", "checking app", 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var reads atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				reads.Add(1)
+				read := reads.Add(1)
 				if r.Method != "GET" || !strings.HasPrefix(r.URL.Path, "/v1/apps/preflight-cleanup-test-") {
 					t.Errorf("unexpected cleanup probe: %s %s", r.Method, r.URL.Path)
+				}
+				if tc.stallFirst && (read == 1 || tc.status == 0) {
+					<-r.Context().Done()
+					return
 				}
 				w.WriteHeader(tc.status)
 				fmt.Fprint(w, `{"error":"not found"}`)
@@ -76,7 +127,9 @@ exit 2
 			cmd.Env = append(cmd.Environ(), fakeFlyEnv+"="+fakeFly)
 			output, err := cmd.CombinedOutput()
 
-			if tc.status == 0 {
+			if tc.stallFirst {
+				require.EqualValues(t, 2, reads.Load(), "%s", output)
+			} else if tc.status == 0 {
 				require.Zero(t, reads.Load())
 			} else {
 				require.EqualValues(t, 1, reads.Load(), "%s", output)
