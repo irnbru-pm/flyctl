@@ -206,12 +206,13 @@ func Parse(version string) (Version, error) {
 
 	out := Version{}
 
-	parts := strings.SplitN(version, "-", 2)
+	core, metadata, _ := strings.Cut(version, "+")
+	out.BuildMeta = metadata
+	parts := strings.SplitN(core, "-", 2)
 	// versionStr contains "MAJOR.MINOR.PATCH"
 	versionStr := parts[0]
 	suffixStr := ""
 	// if parts has a length of 2, suffixStr contains "CHANNEL.BUILD" or "CHANNEL-BUILD" (latter is old format)
-	// suffix may also contain "+BUILD.META"
 	if len(parts) == 2 {
 		suffixStr = parts[1]
 	}
@@ -252,13 +253,6 @@ func Parse(version string) (Version, error) {
 	}
 
 	if suffixStr != "" {
-		// if suffix contains a "+", put everything after the plux into BuildMeta and remove it from suffixStr
-		parts = strings.Split(suffixStr, "+")
-		if len(parts) == 2 {
-			out.BuildMeta = parts[1]
-			suffixStr = parts[0]
-		}
-
 		// handle old v0.1.xxx format first, which separated channel and build with a dash
 		// old channels began with either "pre-", or "beta-"
 		if !IsCalVer(out) && (strings.HasPrefix(suffixStr, "pre-") || strings.HasPrefix(suffixStr, "beta-")) {

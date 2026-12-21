@@ -71,6 +71,12 @@ func TestEncode(t *testing.T) {
 	}
 }
 
+func TestStableBuildMetadata(t *testing.T) {
+	v, err := Parse("0.5.39+bru.1")
+	require.NoError(t, err)
+	assert.Equal(t, "0.5.39+bru.1", v.String())
+}
+
 func TestParseVPrefix(t *testing.T) {
 	v1, err1 := Parse("0.1.2")
 	v2, err2 := Parse("v0.1.2")
