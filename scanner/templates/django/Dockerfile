@@ -48,20 +48,22 @@ ENV PATH="/code/.venv/bin:$PATH"
 RUN pip install uv
 COPY pyproject.toml /code/
 RUN uv pip install --system --no-cache -r pyproject.toml
+{{ else if .pipIncludes -}}
+COPY . /code
+RUN pip install --upgrade pip && pip install -r {{ .requirementsFile }} --no-cache-dir
 {{ else -}}
-COPY requirements.txt /tmp/requirements.txt
+COPY {{ .requirementsFile }} /tmp/{{ .requirementsFile }}
 RUN set -ex && \
     pip install --upgrade pip && \
-    pip install -r /tmp/requirements.txt && \
+    pip install -r /tmp/{{ .requirementsFile }} && \
     rm -rf /root/.cache/
 {{ end -}}
 
+{{ if not .pipIncludes -}}
 COPY . /code
-{{ if .collectStatic }}
-{{ if not .hasRandomSecretKey -}}
-ENV SECRET_KEY "{{ .randomSecretKey }}"
 {{ end -}}
-RUN python manage.py collectstatic --noinput
+{{ if .collectStatic }}
+RUN {{ if not .hasRandomSecretKey }}SECRET_KEY=django-insecure-build-only {{ end }}python manage.py collectstatic --noinput
 {{ end }}
 EXPOSE {{ .port }}
 
