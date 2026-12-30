@@ -23,6 +23,7 @@ import (
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/iostreams"
@@ -292,7 +293,7 @@ func TestPrintBlueInspection(t *testing.T) {
 	var out bytes.Buffer
 	strategy.io.ErrOut = &out
 
-	strategy.printBlueInspection()
+	strategy.printBlueInspection(nil)
 
 	assert.Contains(t, out.String(), "Blue machines may still need cleanup")
 	assert.Contains(t, out.String(), "fly machine status -a test-app 1")
@@ -495,7 +496,7 @@ func TestAllMachinesHealthyNeedsEveryCheckPassing(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bg := &blueGreen{}
-			require.Equal(t, tc.want, bg.allMachinesHealthy(tc.states))
+			require.Equal(t, tc.want, bg.allMachinesHealthy(&greenHealthResults{checks: tc.states}))
 		})
 	}
 }
@@ -571,6 +572,77 @@ func TestDeploy(t *testing.T) {
 	})
 }
 
+func TestBlueGreenCheckpointDuringProxyWait(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		tagDelay   time.Duration
+		tagFails   bool
+		wantCordon time.Duration
+	}{
+		{"short checkpoint", 4 * time.Second, false, 10 * time.Second},
+		{"slow checkpoint", 12 * time.Second, false, 12 * time.Second},
+		{"failed tag", 4 * time.Second, true, 10 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Blue Machines 1 and 2 are replaced by 3 and 4.
+			base := &mockFlapsClient{nextMachineID: 2, leases: map[string]struct{}{"3": {}, "4": {}}}
+			client := &mock.FlapsClient{
+				LaunchFunc: base.Launch, ReleaseLeaseFunc: base.ReleaseLease,
+				WaitFunc: base.Wait, DestroyFunc: base.Destroy,
+			}
+			bg := newBlueGreenStrategy(client, 2)
+			bg.waitBeforeCordon = 10 * time.Second
+			bg.waitBeforeStop = 10 * time.Second
+			synctest.Test(t, func(t *testing.T) {
+				bg.aborted = make(chan struct{})
+				var ready, cordoned time.Time
+				client.UncordonFunc = func(_ context.Context, _, id, _ string) error {
+					if id == "4" {
+						time.Sleep(3 * time.Second)
+						ready = time.Now()
+					}
+
+					return nil
+				}
+				client.SetMetadataFunc = func(_ context.Context, _, id, _, _ string) error {
+					if id == "2" {
+						time.Sleep(tc.tagDelay)
+						if tc.tagFails {
+							return errors.New("tag failed")
+						}
+					}
+
+					return nil
+				}
+				client.GetFunc = func(ctx context.Context, app, id string) (*fly.Machine, error) {
+					if id == "1" || id == "2" {
+						assert.Equal(t, tc.wantCordon, time.Since(ready), "refresh blue host status")
+					}
+
+					return base.Get(ctx, app, id)
+				}
+				client.CordonFunc = func(ctx context.Context, app, id, nonce string) error {
+					assert.Equal(t, tc.wantCordon, time.Since(ready), "cordon blue")
+					if id == "2" {
+						time.Sleep(2 * time.Second)
+						cordoned = time.Now()
+					}
+
+					return base.Cordon(ctx, app, id, nonce)
+				}
+				client.StopFunc = func(ctx context.Context, app string, in fly.StopMachineInput, nonce string) error {
+					assert.Equal(t, 10*time.Second, time.Since(cordoned), "stop blue")
+
+					return base.Stop(ctx, app, in, nonce)
+				}
+
+				require.NoError(t, bg.Deploy(flapsutil.NewContextWithClient(t.Context(), client)))
+				require.ElementsMatch(t, []string{"1", "2"}, base.stopped)
+			})
+		})
+	}
+}
+
 // Teardown re-reads each blue Machine's host status instead of trusting the
 // list from the start of the deploy (superfly/flyctl#6279).
 func TestTeardownUsesCurrentHostStatus(t *testing.T) {
@@ -609,7 +681,7 @@ func TestTeardownUsesCurrentHostStatus(t *testing.T) {
 				return &fly.Machine{ID: id, HostStatus: tc.fresh}, nil
 			}
 
-			require.NoError(t, bg.tearDownBlueMachines(ctx))
+			require.NoError(t, bg.tearDownBlueMachines(ctx, 0))
 
 			client.mu.Lock()
 			defer client.mu.Unlock()
@@ -663,6 +735,9 @@ func TestDestroyBlueMachinesStopsRefreshAfterFallbackOrNotFound(t *testing.T) {
 	for _, tc := range []string{"not found", "force destroy"} {
 		t.Run(tc, func(t *testing.T) {
 			client := &mock.FlapsClient{
+				GetFunc: func(_ context.Context, _, id string) (*fly.Machine, error) {
+					return &fly.Machine{ID: id, Version: "v1", State: fly.MachineStateDestroyed}, nil
+				},
 				DestroyFunc: func(_ context.Context, _ string, _ fly.RemoveMachineInput, nonce string) error {
 					if tc == "not found" {
 						return &flaps.FlapsError{ResponseStatusCode: http.StatusNotFound, OriginalError: errors.New("machine not found")}
@@ -680,7 +755,7 @@ func TestDestroyBlueMachinesStopsRefreshAfterFallbackOrNotFound(t *testing.T) {
 			bg := newBlueGreenStrategy(client, 1)
 			defer bg.ctrlcHook.Done()
 			m := bg.blueMachines[0].leasableMachine.Machine()
-			m.LeaseNonce = "original"
+			m.LeaseNonce, m.Version = "original", "v1"
 			if tc == "force destroy" {
 				m.HostStatus = fly.HostStatusUnreachable
 			}
@@ -806,6 +881,33 @@ func TestRefreshBlueHostStatusStopsOnAbort(t *testing.T) {
 	require.EqualValues(t, 1, gets.Load())
 }
 
+func TestBlueGreenCleanupLookupFailure(t *testing.T) {
+	for _, lookupErr := range []error{
+		context.DeadlineExceeded,
+		&flaps.FlapsError{ResponseStatusCode: http.StatusServiceUnavailable, OriginalError: errors.New("service unavailable")},
+	} {
+		t.Run(lookupErr.Error(), func(t *testing.T) {
+			client := &mockFlapsClient{GetFunc: func(context.Context, string, string) (*fly.Machine, error) {
+				return nil, lookupErr
+			}}
+			bg := newStrategyWithImages(client, fly.MachineImageRef{Tag: "old"}, fly.MachineImageRef{Tag: "new"})
+			t.Cleanup(bg.ctrlcHook.Done)
+			bg.blueMachines[0].leasableMachine.Machine().Config.Metadata[fly.MachineConfigMetadataKeyFlyctlBGTag] = safeToDestroyValue
+			for _, entry := range bg.blueMachines {
+				require.NoError(t, entry.leasableMachine.AcquireLease(t.Context(), time.Minute))
+			}
+
+			md := &machineDeployment{app: bg.app, io: bg.io, flapsClient: client, colorize: bg.colorize}
+			err := md.updateUsingBlueGreenStrategy(t.Context(), bg.blueMachines)
+			require.ErrorIs(t, err, lookupErr)
+			require.ErrorIs(t, err, ErrResumeCleanup)
+			require.False(t, flyerr.IsExpected(err))
+			require.Empty(t, client.destroyCalls)
+			require.Empty(t, client.launchInputs)
+		})
+	}
+}
+
 func TestDeployResumesPreviousCleanup(t *testing.T) {
 	const tag = fly.MachineConfigMetadataKeyFlyctlBGTag
 	for _, tc := range []struct {
@@ -913,6 +1015,7 @@ func TestDeployDoesNotResumeCleanupFromStaleMetadata(t *testing.T) {
 	err := bg.Deploy(ctx)
 
 	require.ErrorIs(t, err, ErrMultipleImageVersions)
+	require.True(t, flyerr.IsExpected(err))
 	require.Empty(t, client.destroyCalls)
 	require.Empty(t, client.launchInputs)
 }
@@ -1404,6 +1507,7 @@ func TestDetectMultipleImageVersions_DifferentImages(t *testing.T) {
 
 	err := strategy.DetectMultipleImageVersions(ctx)
 	assert.ErrorIs(t, err, ErrMultipleImageVersions)
+	assert.True(t, flyerr.IsExpected(err))
 }
 
 // TestDetectMultipleImageVersions_EmptyImageRefRefreshSucceeds verifies that

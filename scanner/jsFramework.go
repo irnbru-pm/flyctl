@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -73,8 +74,8 @@ const (
 // It runs after every other scanner, so a project that was detected as
 // something else before (its own Dockerfile, a server in another language
 // with a SvelteKit front end, a prebuilt static site) still is.
-func configureSvelteKitStarter(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
-	return scanJSFramework(sourceDir, svelteKitStarter)
+func configureSvelteKitStarter(sourceDir string, config *ScannerConfig) (*SourceInfo, error) {
+	return scanJSFramework(sourceDir, config, svelteKitStarter)
 }
 
 // svelteKitMajor captures the major version of a range such as "^3.2.0".
@@ -143,11 +144,11 @@ func isSvelteKitWithoutStartScript(packageJson map[string]any) bool {
 // criteria: if you are running node, the running node version must be at least 16,
 // for bun the running bun version must be at least 0.5.3.  If there turns out to be
 // demand for earlier versions of node or bun, we can adjust this requirement.
-func configureJsFramework(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
-	return scanJSFramework(sourceDir, noJSStarter)
+func configureJsFramework(sourceDir string, config *ScannerConfig) (*SourceInfo, error) {
+	return scanJSFramework(sourceDir, config, noJSStarter)
 }
 
-func scanJSFramework(sourceDir string, starter jsStarter) (*SourceInfo, error) {
+func scanJSFramework(sourceDir string, config *ScannerConfig, starter jsStarter) (*SourceInfo, error) {
 	// first ensure that there is a package.json
 	if !checksPass(sourceDir, fileExists("package.json")) {
 		return nil, nil
@@ -336,20 +337,14 @@ func scanJSFramework(sourceDir string, starter jsStarter) (*SourceInfo, error) {
 		srcInfo.SkipDatabase = true
 	}
 
-	// etract port from EXPOSE statement in dockerfile
-	dockerfile, err := os.ReadFile("Dockerfile")
-	if err == nil {
-		m := portRegex.FindStringSubmatch(string(dockerfile))
-
-		for i, name := range portRegex.SubexpNames() {
-			if len(m) > 0 && name == "port" {
-				portFromDockerfile, err := strconv.Atoi(m[i])
-				if err == nil {
-					srcInfo.Port = portFromDockerfile
-
-					continue
-				}
-			}
+	var stage dockerfileStage
+	dockerfilePath := filepath.Join(sourceDir, "Dockerfile")
+	if dockerfile, err := os.ReadFile(dockerfilePath); err == nil {
+		srcInfo.DockerfilePath = dockerfilePath
+		stage = scanDockerfileStage(dockerfile, config)
+		srcInfo.Port = stage.port
+		if !config.CopiedConfig {
+			srcInfo.Volumes = stage.mounts()
 		}
 	}
 
@@ -370,8 +365,10 @@ func scanJSFramework(sourceDir string, starter jsStarter) (*SourceInfo, error) {
 		srcInfo.Port = 8080
 	} else if startScript, ok := scripts["start"].(string); ok && strings.Contains(startScript, "meteor") {
 		srcInfo.Family = "Meteor"
+		// Route to the same port we tell Meteor to listen on.
+		srcInfo.Port = cmp.Or(config.ExistingPort, 3000)
 		srcInfo.Env = map[string]string{
-			"PORT":     "3000",
+			"PORT":     strconv.Itoa(srcInfo.Port),
 			"ROOT_URL": "APP_URL",
 		}
 	} else if deps["@nestjs/core"] != nil {
@@ -400,11 +397,35 @@ func scanJSFramework(sourceDir string, starter jsStarter) (*SourceInfo, error) {
 		}
 	}
 
-	if srcInfo.Port == 0 {
-		srcInfo.Port = 3000
-	}
+	srcInfo.Port = cmp.Or(srcInfo.Port, config.ExistingPort, stage.fallbackPort, 3000)
 
 	return srcInfo, nil
+}
+
+// A pnpm workspace member can share the root lockfile. Use its own
+// packageManager declaration only when no local lockfile takes precedence.
+func useDeclaredPNPM(pkg map[string]any) bool {
+	manager, _ := pkg["packageManager"].(string)
+	version, ok := strings.CutPrefix(manager, "pnpm@")
+	if !ok {
+		return false
+	}
+	_, err := semver.Parse(version)
+
+	return err == nil && !absFileExists("package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "bun.lock")
+}
+
+func hasWorkspaceDependency(pkg map[string]any) bool {
+	for _, field := range []string{"dependencies", "devDependencies", "optionalDependencies", "peerDependencies"} {
+		deps, _ := pkg[field].(map[string]any)
+		for _, dep := range deps {
+			if spec, ok := dep.(string); ok && strings.HasPrefix(spec, "workspace:") {
+				return true
+			}
+		}
+	}
+
+	return false
 }
 
 func JsFrameworkCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchPlan, flags []string) error {
@@ -433,7 +454,8 @@ func JsFrameworkCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchP
 
 	// run dockerfile-node if Dockerfile doesn't already exist, or there is a database to be set up
 	_, err = os.Stat("Dockerfile")
-	if errors.Is(err, fs.ErrNotExist) || srcInfo.DatabaseDesired == DatabaseKindSqlite || srcInfo.DatabaseDesired == DatabaseKindPostgres {
+	newDockerfile := errors.Is(err, fs.ErrNotExist)
+	if newDockerfile || srcInfo.DatabaseDesired == DatabaseKindSqlite || srcInfo.DatabaseDesired == DatabaseKindPostgres {
 		var args []string
 
 		// add --skip flag if Dockerfile already exists
@@ -441,13 +463,17 @@ func JsFrameworkCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchP
 			flags = append([]string{"--skip"}, flags...)
 		}
 
+		// A clean checkout runs the generator with npx regardless of the
+		// package manager the app uses.
+		bunLock := absFileExists("bun.lockb")
+		usesPNPM := !bunLock && (absFileExists("pnpm-lock.yaml") || useDeclaredPNPM(packageJson))
 		_, err = os.Stat("node_modules")
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
 			args = []string{"npx", "--yes"}
-		case absFileExists("bun.lockb"):
+		case bunLock:
 			args = []string{"bun", "add", "-d"}
-		case absFileExists("pnpm-lock.yaml"):
+		case usesPNPM:
 			args = []string{"pnpm", "add", "-D"}
 			if absFileExists("pnpm-workspace.yaml") {
 				args = []string{"pnpm", "add", "-w", "-D"}
@@ -486,7 +512,7 @@ func JsFrameworkCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchP
 
 			if err := runGenerator(cmd, !srcInfo.NonInteractive); err != nil {
 				var exitError *exec.ExitError
-				if errors.As(err, &exitError) && exitError.ExitCode() == 42 {
+				if args[0] == "npx" && errors.As(err, &exitError) && exitError.ExitCode() == 42 {
 					// generator exited with code 42, which means existing
 					// Dockerfile contains errors which will prevent deployment.
 					srcInfo.SkipDeploy = true
@@ -554,6 +580,13 @@ func JsFrameworkCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchP
 					return nodeGeneratorError(err, "failed to generate Dockerfile")
 				}
 			}
+		}
+
+		// Even a local lockfile can link to packages outside the build context.
+		if newDockerfile && usesPNPM && !srcInfo.SkipDeploy && hasWorkspaceDependency(packageJson) {
+			srcInfo.Notice = "This app uses workspace: dependencies. Check that the Dockerfile installs them with pnpm and includes the required workspace packages."
+			srcInfo.DeployFromWorkspaceRoot = true
+			srcInfo.DeployDocs = "Run 'fly deploy' from the workspace root with --config and --dockerfile pointing to this app's files."
 		}
 	}
 

@@ -15,6 +15,7 @@ import (
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/launchdarkly"
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/mock"
@@ -67,6 +68,25 @@ func TestComposeImageOnly(t *testing.T) {
 		}
 		require.Equal(t, map[string]string{"app": "example/web:1", "cache": "redis:7"}, images)
 	}
+}
+
+func TestComposeTaggedDigest(t *testing.T) {
+	const pin = "sha256:f107dbfaa732063b31ee94aa728c4f5648a672259fd62bfaa245f9b7a53b5479"
+	const image = "docker.io/gitea/gitea:28.5.0@" + pin
+	ctx, cfg := composeProject(t, "  app: {image: '"+image+"'}")
+	streams, _, _, stderr := iostreams.Test()
+	img, err := prepareDeploymentImage(iostreams.NewContext(ctx, streams), &flaps.App{}, cfg)
+	require.NoError(t, err)
+	require.Equal(t, image, img.Tag)
+	require.True(t, img.ExplicitPin)
+	require.Contains(t, stderr.String(), "pinned to "+pin)
+	require.Contains(t, stderr.String(), "Changing the tag alone")
+
+	// A build-only Compose run with no build must not contact the resolver.
+	require.NoError(t, flag.FromContext(ctx).Set("build-only", "true"))
+	ctx = flyutil.NewContextWithClient(ctx, &mock.Client{})
+	_, err = prepareDeploymentImage(ctx, &flaps.App{}, cfg)
+	require.NoError(t, err)
 }
 
 func TestComposeDeploymentImagePins(t *testing.T) {
@@ -773,7 +793,9 @@ func TestComposeRestartUnavailableRelease(t *testing.T) {
 	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
 		return []*fly.Machine{unreachable}, nil
 	}})
-	require.ErrorContains(t, md.setImg(ctx), "no current release")
+	var noRelease *NoCurrentReleaseError
+	require.ErrorAs(t, md.setImg(ctx), &noRelease)
+	require.False(t, noRelease.NoLaunchMachines)
 	lookupErr = context.DeadlineExceeded
 	require.ErrorIs(t, md.setImg(ctx), lookupErr)
 	require.Empty(t, md.img)

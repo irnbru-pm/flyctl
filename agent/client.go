@@ -29,6 +29,7 @@ import (
 	"github.com/superfly/flyctl/internal/buildinfo"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/logger"
 	"github.com/superfly/flyctl/internal/sentry"
@@ -59,7 +60,27 @@ func Establish(ctx context.Context, apiClient wireguard.WebClient) (*Client, err
 			}
 		}
 
-		return StartDaemon(ctx)
+		if Isolated() {
+			return StartDaemon(ctx)
+		}
+		started, startErr := startDaemon(ctx)
+		if _, busy := startErr.(alreadyStartingError); !busy {
+			return started, startErr
+		}
+
+		// Another command can still hold the lock after its agent is ready.
+		// Check once, then use the usual peer and version checks below.
+		probe, cancel := context.WithTimeout(ctx, time.Second)
+		res, err = c.Ping(probe)
+		cancel()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err != nil || res.Version != buildinfo.Version().String() {
+			sentry.CaptureException(startErr, sentry.WithTraceID(ctx))
+
+			return nil, startErr
+		}
 	}
 
 	// A running agent keeps its own copy of the saved peers, so pruning the
@@ -370,6 +391,36 @@ func tunnelOrg(state *wg.WireGuardState, fallback string) string {
 	return fallback
 }
 
+// doNoTokens closes the socket to interrupt an exchange. Either the closing
+// goroutine or the interrupted read/write can finish first.
+func tunnelCommandError(ctx context.Context, err error) error {
+	if op, ok := err.(*net.OpError); ok && (op.Op == "read" || op.Op == "write") {
+		if op.Err != net.ErrClosed {
+			return err
+		}
+	} else if err != net.ErrClosed {
+		return err
+	}
+
+	switch ctx.Err() {
+	case context.DeadlineExceeded:
+		return context.DeadlineExceeded
+	case context.Canceled:
+		cause := context.Cause(ctx)
+		if cause == context.Canceled {
+			return flyerr.Expected(err)
+		}
+		// main uses signal.NotifyContext. Other causes can include both
+		// cancellation and a real failure, so keep the socket error for those.
+		if errors.Is(cause, context.Canceled) &&
+			(cause.Error() == os.Interrupt.String()+" signal received" || cause.Error() == syscall.SIGTERM.String()+" signal received") {
+			return cause
+		}
+	}
+
+	return err
+}
+
 // Traced commands extend the diagnostic protocol. Retry an older verb only
 // on a bare unsupported-command reply, never an actual operation failure.
 func (c *Client) tunnelCommand(ctx context.Context, verb, slug, network string) (res *EstablishResponse, err error) {
@@ -402,7 +453,7 @@ func (c *Client) tunnelCommand(ctx context.Context, verb, slug, network string) 
 			return readErr
 		})
 		if err != nil {
-			return nil, err
+			return nil, tunnelCommandError(ctx, err)
 		}
 
 		switch {

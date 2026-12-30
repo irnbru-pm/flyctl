@@ -26,6 +26,7 @@ import (
 	"github.com/superfly/flyctl/internal/command/deploy/statics"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/prompt"
@@ -59,6 +60,7 @@ type MachineDeploymentArgs struct {
 	App                *flaps.App
 	DeploymentImage    string
 	ImagePin           string
+	ExplicitPin        bool
 	Strategy           string
 	EnvFromFlags       []string
 	PrimaryRegionFlag  string
@@ -68,6 +70,8 @@ type MachineDeploymentArgs struct {
 	SkipReleaseCommand bool
 	MaxUnavailable     *float64
 	RestartOnly        bool
+	// SawLaunchMachine records a Launch Machine seen before planning a restart.
+	SawLaunchMachine bool
 	// IgnoreYesFlag stops a --yes on the running command from answering the
 	// deployment's prompts, for commands that take --yes for other reasons.
 	IgnoreYesFlag         bool
@@ -102,6 +106,7 @@ func argsFromManifest(manifest *DeployManifest, app *flaps.App) MachineDeploymen
 		App:                   app,
 		DeploymentImage:       manifest.DeploymentImage,
 		ImagePin:              manifest.ImagePin,
+		ExplicitPin:           manifest.ExplicitPin,
 		Strategy:              manifest.Strategy,
 		EnvFromFlags:          manifest.EnvFromFlags,
 		PrimaryRegionFlag:     manifest.PrimaryRegionFlag,
@@ -143,26 +148,36 @@ type machineDeployment struct {
 	stagedReplacements sync.Map
 	// updateProgress records per-planned-ID outcomes across parallel updates and retries.
 	updateProgress sync.Map
+	// spotReplacements serializes use of survivor leases by region in this deploy.
+	spotReplacements sync.Map
 
 	// apiClient is a client to use web GraphQL.
 	apiClient webClient
 	// flapsClient is a client to use flaps.
 	flapsClient flapsutil.FlapsClient
 	// uiexClient is a client to use api.fly.io, which is implemented by both ui-ex and web.
-	uiexClient uiexutil.Client
-	io         *iostreams.IOStreams
-	colorize   *iostreams.ColorScheme
-	app        *flaps.App
-	appConfig  *appconfig.Config
-	img        string
-	imgPin     string
+	uiexClient  uiexutil.Client
+	io          *iostreams.IOStreams
+	colorize    *iostreams.ColorScheme
+	app         *flaps.App
+	appConfig   *appconfig.Config
+	img         string
+	imgPin      string
+	explicitPin bool
 	// Only Compose releases record whether the console has a separate image.
 	composeProjectImage *bool
 	// machineSet is this application's machines.
 	machineSet            machine.MachineSet
+	sawLaunchEarlier      bool
+	noLaunchMachines      bool
 	releaseCommandMachine machine.MachineSet
 	releaseOutputMu       sync.Mutex // Live logs and start warnings share stderr.
 	availableVolumeCounts map[string]map[string]int
+	inventoryRegions      *flaps.RegionData
+	stageGroupChange      bool
+	filteredStages        []*fly.Machine
+	retainedMachines      regionalPeers
+	volumeRegions         map[string]bool
 	strategy              string
 	releaseId             string
 	releaseVersion        int
@@ -174,6 +189,7 @@ type machineDeployment struct {
 	restartOnly           bool
 	ignoreYesFlag         bool
 	waitTimeout           time.Duration
+	defaultWait           bool
 	stopSignal            string
 	leaseTimeout          time.Duration
 	leaseDelayBetween     time.Duration
@@ -185,6 +201,7 @@ type machineDeployment struct {
 	increasedAvailability bool
 	listenAddressChecked  sync.Map
 	updateOnly            bool
+	updateOnlySurvivors   []string
 	excludeRegions        map[string]bool
 	onlyRegions           map[string]bool
 	excludeMachines       map[string]bool
@@ -277,6 +294,7 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 	}
 
 	var waitTimeout time.Duration
+	var defaultWait bool
 	switch {
 	case args.WaitTimeout != nil:
 		waitTimeout = *args.WaitTimeout
@@ -284,6 +302,7 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 		waitTimeout = appConfig.Deploy.WaitTimeout.Duration
 	default:
 		waitTimeout = DefaultWaitTimeout
+		defaultWait = true
 	}
 
 	var releaseCmdTimeout time.Duration
@@ -322,14 +341,17 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 		appConfig:             appConfig,
 		img:                   args.DeploymentImage,
 		imgPin:                args.ImagePin,
+		explicitPin:           args.ExplicitPin,
 		skipSmokeChecks:       args.SkipSmokeChecks,
 		skipHealthChecks:      args.SkipHealthChecks,
 		skipDNSChecks:         args.SkipDNSChecks,
 		skipReleaseCommand:    args.SkipReleaseCommand,
 		restartOnly:           args.RestartOnly,
+		sawLaunchEarlier:      args.SawLaunchMachine,
 		ignoreYesFlag:         args.IgnoreYesFlag,
 		maxUnavailable:        maxUnavailable,
 		waitTimeout:           waitTimeout,
+		defaultWait:           defaultWait,
 		stopSignal:            args.StopSignal,
 		leaseTimeout:          leaseTimeout,
 		leaseDelayBetween:     leaseDelayBetween,
@@ -366,7 +388,12 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 
 		return nil, err
 	}
-	if err := md.setImg(ctx); err != nil {
+	// Compose image recovery can still find a Launch Machine.
+	err = md.setImg(ctx)
+	if md.restartOnly && md.isFirstDeploy && !md.updateOnly && md.noLaunchMachines {
+		fmt.Fprintf(md.io.ErrOut, "%s Your app doesn't have any Fly Launch machines, so there are none to update. Learn more at \nhttps://docs.fly.io/launch\n\n", md.colorize.Yellow("[WARNING]"))
+	}
+	if err != nil {
 		tracing.RecordError(ctx, span, err, "failed to set img")
 
 		return nil, err
@@ -374,6 +401,10 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 	if err := md.setFirstDeploy(ctx); err != nil {
 		tracing.RecordError(ctx, span, err, "failed to set first depoyment")
 
+		return nil, err
+	}
+
+	if err := md.checkPrimaryRegion(ctx); err != nil {
 		return nil, err
 	}
 
@@ -423,6 +454,7 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 		return err
 	}
 
+	initiallyEmpty := !md.sawLaunchEarlier && len(machines) == 0
 	missingGroups := md.missingProcessGroups(machines)
 	if md.strategy == "bluegreen" && len(missingGroups) > 0 && (md.app.Deployed() || md.app.MachineCount > 0 || len(machines) > 0) {
 		terminal.Debugf("Machine list omitted configured process groups %s; refreshing before deploy\n", strings.Join(missingGroups, ", "))
@@ -444,6 +476,17 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 				tracing.RecordError(ctx, span, err, "failed to verify machine inventory")
 
 				return err
+			}
+		}
+	}
+
+	// Include stopped and filtered Machines, but only those returned by
+	// ListFlyAppsMachines. A release command cannot keep an app running.
+	var candidates []string
+	if md.updateOnly && !md.restartOnly {
+		for _, m := range machines {
+			if updateOnlySurvivor(m) {
+				candidates = append(candidates, m.ID)
 			}
 		}
 	}
@@ -475,9 +518,17 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 		}
 	}
 
+	// Filtered Machines stay put, including outside the primary region.
+	md.retainedMachines = nil
+	md.filteredStages = nil
 	filtersApplied := map[string]struct{}{}
 	machines = slices.DeleteFunc(machines, func(m *fly.Machine) bool {
-		return md.machineFilteredFromDeployment(m, filtersApplied)
+		filtered := md.machineFilteredFromDeployment(m, filtersApplied)
+		if filtered {
+			md.retainFilteredMachine(m)
+		}
+
+		return filtered
 	})
 
 	if md.strategy == "bluegreen" && len(machines) == 0 {
@@ -492,8 +543,17 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 		}
 	}
 
+	for _, m := range activeMachines {
+		md.retainFilteredMachine(m)
+	}
+
+	// The refresh or the active list can find a Launch Machine missing
+	// from an earlier read. Only claim there are none if the lists agree.
+	md.noLaunchMachines = initiallyEmpty && nMachines == 0 && !slices.ContainsFunc(activeMachines, (*fly.Machine).IsFlyAppsPlatform)
 	if nMachines == 0 && len(activeMachines) > 0 {
-		fmt.Fprintf(md.io.ErrOut, "%s Your app doesn't have any Fly Launch machines, so we'll create one now. Learn more at \nhttps://docs.fly.io/launch\n\n", aurora.Yellow("[WARNING]"))
+		if !md.updateOnly && !md.restartOnly {
+			fmt.Fprintf(md.io.ErrOut, "%s Your app doesn't have any Fly Launch machines, so we'll create one now. Learn more at \nhttps://docs.fly.io/launch\n\n", aurora.Yellow("[WARNING]"))
+		}
 		md.isFirstDeploy = true
 	}
 
@@ -521,6 +581,11 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 	}
 
 	md.machineSet = machine.NewMachineSet(md.flapsClient, md.io, md.app.Name, machines, true)
+	if md.updateOnly && !md.restartOnly {
+		if err := md.planUpdateOnlyRemoval(candidates); err != nil {
+			return err
+		}
+	}
 	var releaseCmdSet []*fly.Machine
 	if releaseCmdMachine != nil {
 		releaseCmdSet = []*fly.Machine{releaseCmdMachine}
@@ -528,6 +593,11 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 	md.releaseCommandMachine = machine.NewMachineSet(md.flapsClient, md.io, md.app.Name, releaseCmdSet, true)
 
 	return nil
+}
+
+func persistentMachine(m *fly.Machine) bool {
+	return m != nil && m.ID != "" && m.IsActive() && m.State != fly.MachineStateArchived &&
+		m.Config != nil && !m.Config.AutoDestroy && m.Config.Metadata["fly_canary"] != "true"
 }
 
 func (md *machineDeployment) missingProcessGroups(machines []*fly.Machine) []string {
@@ -554,6 +624,7 @@ func (md *machineDeployment) verifyMissingProcessGroups(ctx context.Context, mis
 	if regionData == nil {
 		return errors.New("could not verify whether the Machine inventory is complete: Fly returned no regions")
 	}
+	md.inventoryRegions = regionData
 	group, scanCtx := errgroup.WithContext(ctx)
 	group.SetLimit(machineInventoryRegionWorkers)
 	seenRegions := make(map[string]bool)
@@ -688,6 +759,7 @@ func (md *machineDeployment) setVolumes(ctx context.Context) error {
 		return fmt.Errorf("Error fetching application volumes: %w", err)
 	}
 
+	md.volumeRegions = createdVolumeRegions(volumes)
 	unattached := lo.Filter(volumes, func(v fly.Volume, _ int) bool {
 		return v.AttachedAllocation == nil && v.AttachedMachine == nil && v.HostStatus == "ok"
 	})
@@ -766,11 +838,11 @@ func (md *machineDeployment) validateVolumeConfig(ctx context.Context) error {
 						switch confirmed, err := prompt.Confirm(ctx, "Do you still want to continue and detach the volume? This will replace the machine."); {
 						case err == nil:
 							if !confirmed {
-								return fmt.Errorf(
+								return flyerr.Expected(fmt.Errorf(
 									"deployment cancelled: machine %s [%s] has a volume mounted but app config does not specify a volume; "+
 										"remove the volume from the machine or add a [mounts] section to fly.toml",
 									m.ID, groupName,
-								)
+								))
 							}
 						case prompt.IsNonInteractive(err):
 							return prompt.NonInteractiveError(fmt.Sprintf(
@@ -793,11 +865,12 @@ func (md *machineDeployment) validateVolumeConfig(ctx context.Context) error {
 				if mms := mConfig.Mounts; len(mms) > 0 && mntSrc != "" && mms[0].Name != "" && mntSrc != mms[0].Name {
 					// TODO: Changed the attached volume to an existing machine is not possible, but it could replace the machine
 					// by another running on the same zone than the new volume.
-					return fmt.Errorf(
+					// This is for the user to resolve in fly.toml, so it's not sent to Sentry.
+					return flyerr.Expected(fmt.Errorf(
 						"machine %s [%s] has volume %s named %q attached, but fly.toml specifies mount source %q; "+
 							"deploy cannot switch volumes on an existing Machine. To keep using this volume, set the mount source to %q",
 						m.ID, groupName, mms[0].Volume, mms[0].Name, mntSrc, mms[0].Name,
-					)
+					))
 				}
 			}
 
@@ -819,6 +892,7 @@ func (md *machineDeployment) validateVolumeConfig(ctx context.Context) error {
 				}
 				if len(missing) > 0 {
 					// TODO: May change this by a prompt to create new volumes right away (?)
+					// A matching volume may be on an unreachable host.
 					return fmt.Errorf(
 						"Process group '%s' needs volumes with name '%s' to fulfill mounts defined in fly.toml; "+
 							"Run `fly volume create %s -r REGION -n COUNT` for the following regions and counts: %s",
@@ -828,6 +902,10 @@ func (md *machineDeployment) validateVolumeConfig(ctx context.Context) error {
 			}
 
 		case false:
+			// --update-only leaves groups without Machines empty.
+			if md.updateOnly {
+				continue
+			}
 			// Check if there are unattached volumes for new groups with mounts
 			for _, m := range groupConfig.Mounts {
 				region := md.appConfig.PrimaryRegion
@@ -843,6 +921,13 @@ func (md *machineDeployment) validateVolumeConfig(ctx context.Context) error {
 	return nil
 }
 
+// NoCurrentReleaseError records whether all lookups agreed there were no Launch Machines.
+type NoCurrentReleaseError struct {
+	NoLaunchMachines bool
+}
+
+func (*NoCurrentReleaseError) Error() string { return "app has no current release" }
+
 func (md *machineDeployment) setImg(ctx context.Context) error {
 	if md.img != "" {
 		return md.setComposeImageRole(ctx)
@@ -850,7 +935,11 @@ func (md *machineDeployment) setImg(ctx context.Context) error {
 	ctx = requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID))
 	release, err := uiexutil.LatestRelease(ctx, md.uiexClient, md.app.Name)
 	if err == nil && release != nil {
-		md.img, md.composeProjectImage, err = md.restartImage(ctx, release)
+		recovery := composeRecovery{appName: md.app.Name}
+		md.img, md.composeProjectImage, err = md.restartImage(ctx, release, &recovery)
+		if recovery.sawLaunchMachine {
+			md.noLaunchMachines = false
+		}
 		if err != nil || md.img != "" {
 			return err
 		}
@@ -859,7 +948,7 @@ func (md *machineDeployment) setImg(ctx context.Context) error {
 		return ctx.Err()
 	}
 	if err == nil {
-		err = errors.New("app has no current release")
+		err = &NoCurrentReleaseError{NoLaunchMachines: md.noLaunchMachines}
 	}
 	var image string
 	var fallback []*fly.MachineConfig

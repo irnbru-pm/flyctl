@@ -324,11 +324,21 @@ func buildManifest(ctx context.Context, parentConfig *appconfig.Config, recovera
 
 	appConfig.AppName = lp.AppName
 
-	return &LaunchManifest{
-		Plan:       lp,
-		PlanSource: planSource,
-		Config:     appConfig,
-	}, buildCache, nil
+	m := &LaunchManifest{Plan: lp, PlanSource: planSource, Config: appConfig}
+	if flag.GetBool(ctx, "manifest") && srcInfo != nil && srcInfo.DockerfilePath != "" {
+		m.Dockerfile = &dockerfilePlan{Target: flag.GetString(ctx, "build-target"), CopiedConfig: copiedConfig}
+		if port := flag.GetInt(ctx, "internal-port"); port > 0 {
+			lp.HttpServicePort = port
+			lp.HttpServicePortSetByScanner = false
+		} else if lp.HttpServicePortSetByScanner {
+			m.Dockerfile.ScannedPort = lp.HttpServicePort
+		}
+		if volumes := flag.GetStringSlice(ctx, "volume"); len(volumes) > 0 {
+			m.Dockerfile.Volume = volumes[0]
+		}
+	}
+
+	return m, buildCache, nil
 }
 
 // planPostgres adds Postgres to the plan when the scanner wants it or the
@@ -438,6 +448,21 @@ func stateFromManifest(ctx context.Context, m LaunchManifest, optionalCache *pla
 		}
 	}
 
+	workingDir, err := filepath.Abs(flag.GetString(ctx, "path"))
+	if err != nil {
+		return nil, err
+	}
+	planStep := plan.GetPlanStep(ctx)
+	configPath := filepath.Join(workingDir, appconfig.DefaultConfigFileName)
+	dest, err := launchConfigDestination(ctx, workingDir)
+	if err != nil {
+		return nil, err
+	}
+	if dest != nil {
+		// Use the same resolved file for validation, deploy and its -c hint.
+		configPath = dest.path
+	}
+
 	// A tentative directory name can still redirect the user to deploy.
 	// Let deploy provision the builder on demand for those launches.
 	tentative := optionalCache != nil && optionalCache.tentativeAppName
@@ -498,13 +523,6 @@ func stateFromManifest(ctx context.Context, m LaunchManifest, optionalCache *pla
 		}
 	}
 
-	workingDir := flag.GetString(ctx, "path")
-	if absDir, err := filepath.Abs(workingDir); err == nil {
-		workingDir = absDir
-	}
-	configPath := filepath.Join(workingDir, appconfig.DefaultConfigFileName)
-
-	planStep := plan.GetPlanStep(ctx)
 	if planStep == "" || planStep == "create" {
 		fmt.Fprintln(io.Out, "Creating app in", workingDir)
 	}
@@ -523,6 +541,26 @@ func stateFromManifest(ctx context.Context, m LaunchManifest, optionalCache *pla
 		if existingPort == 0 {
 			existingPort = appConfig.InternalPort()
 		}
+		// Old manifests don't distinguish a copied fly.toml from a fresh scan.
+		if optionalCache != nil && m.Plan.ScannerFamily == "Dockerfile" {
+			copiedConfig = true
+		}
+		rescanPort := false
+		if d := m.Dockerfile; d != nil && planStep == "" {
+			copiedConfig = d.CopiedConfig
+			if !flag.IsSpecified(ctx, "build-target") && d.Target != "" {
+				if err := flag.SetString(ctx, "build-target", d.Target); err != nil {
+					return nil, err
+				}
+			}
+			// Only replace an unedited scanner port when choosing another target.
+			changed := flag.GetString(ctx, "build-target") != d.Target
+			rescanPort = changed && d.ScannedPort != 0 && d.ScannedPort == m.Plan.HttpServicePort && !flag.IsSpecified(ctx, "internal-port")
+			if rescanPort {
+				// Use the same fallback as a direct launch of the new target.
+				existingPort = appConfig.InternalPort()
+			}
+		}
 		srcInfo, appConfig.Build, err = determineSourceInfoWithPort(ctx, appConfig, copiedConfig, workingDir, existingPort)
 		if err != nil {
 			return nil, err
@@ -538,6 +576,14 @@ func stateFromManifest(ctx context.Context, m LaunchManifest, optionalCache *pla
 
 			return nil, fmt.Errorf("launch manifest was created for a %s, but this is a %s", expected, got)
 		}
+		if rescanPort {
+			m.Plan.HttpServicePort = srcInfo.Port
+		}
+		// Older JavaScript manifests never inferred a Dockerfile mount,
+		// and don't say whether the config was copied.
+		if optionalCache != nil && m.Dockerfile == nil && srcInfo.DockerfilePath != "" && scannerFamily != "Dockerfile" {
+			srcInfo.Volumes = nil
+		}
 	}
 
 	var originalCompute *appconfig.Compute
@@ -545,16 +591,15 @@ func stateFromManifest(ctx context.Context, m LaunchManifest, optionalCache *pla
 		originalCompute = m.Config.ComputeForGroup("")
 	}
 
+	m.Config = appConfig
+
 	return &launchState{
 		originalCompute: originalCompute,
 		workingDir:      workingDir,
 		configPath:      configPath,
-		LaunchManifest: LaunchManifest{
-			m.Plan,
-			m.PlanSource,
-			appConfig,
-		},
-		env: envVars,
+		configDest:      dest,
+		LaunchManifest:  m,
+		env:             envVars,
 		planBuildCache: planBuildCache{
 			tentativeAppName: tentative,
 			appConfig:        appConfig,
@@ -1071,15 +1116,23 @@ func determineRegion(ctx context.Context, config *appconfig.Config, org *uiex.Or
 	return placements[0].Region, explanation, nil
 }
 
-// Placements has no error code for a deprecated region. Only act on its
-// two known refusals, and only for the exact region we requested.
-var deprecatedPlacement = regexp.MustCompile("^Region ([a-z]{3}) is deprecated and cannot have new resources provisioned\\. " +
+var regionCodePattern = regexp.MustCompile("^[a-z]{3}$")
+
+// Placements accepts lists and aliases too. Its refusal doesn't name the
+// rejected region, so only offer a switch for a single concrete region.
+func singlePlacementRegion(code string) bool {
+	return code != "any" && code != "usa" && regionCodePattern.MatchString(code)
+}
+
+var deprecatedPlacement = regexp.MustCompile("^the requested region is deprecated for placement\\. " +
+	"See `fly platform regions` for alternatives(?: or choose ([a-z]{3}) explicitly)?$")
+
+var legacyDeprecatedPlacement = regexp.MustCompile("^Region ([a-z]{3}) is deprecated and cannot have new resources provisioned\\. " +
 	"(?:Please consider using an alternate region such as ([a-z]{3})|Please use an alternative region \\(see `fly platform regions`\\)\\.)$")
 
-// Check the suggested region (or ask placements to pick one) with the same
-// organization, compute and Machine count. If we can't verify it, keep the
-// original error and the usual option to fix the plan in the Launch UI.
-func placementAlternative(ctx context.Context, client flapsutil.FlapsClient, req flaps.GetPlacementsRequest, paid bool, err error) fly.Region {
+// The status identifies a placement refusal, but the optional suggestion
+// is only in the message. Only use the legacy wording without a status.
+func placementRetryRegion(requested string, err error) string {
 	// A refusal joined with another failure must not hide that failure.
 	var fe *flaps.FlapsError
 	for ; err != nil; err = errors.Unwrap(err) {
@@ -1088,17 +1141,44 @@ func placementAlternative(ctx context.Context, client flapsutil.FlapsClient, req
 			break
 		}
 	}
-	if fe == nil || fe.ResponseStatusCode != http.StatusBadRequest || req.Region == "any" {
-		return fly.Region{}
+	if fe == nil || fe.ResponseStatusCode != http.StatusBadRequest || !singlePlacementRegion(requested) {
+		return ""
 	}
-	match := deprecatedPlacement.FindStringSubmatch(fe.Error())
-	if match == nil || match[1] != req.Region || match[2] == req.Region || match[2] == "any" {
-		return fly.Region{}
+	var alternate string
+	switch code := fe.StatusCode(); {
+	case code != nil && *code == "deprecated_region":
+		match := deprecatedPlacement.FindStringSubmatch(fe.Error())
+		if match == nil {
+			return ""
+		}
+		alternate = match[1]
+	case len(fe.ResponseBody) == 0 || (code != nil && *code == ""):
+		match := legacyDeprecatedPlacement.FindStringSubmatch(fe.Error())
+		if match == nil || match[1] != requested {
+			return ""
+		}
+		alternate = match[2]
+	default:
+		return ""
+	}
+	if alternate == "" {
+		return "any"
+	}
+	if alternate == requested || !singlePlacementRegion(alternate) {
+		return ""
 	}
 
-	req.Region = match[2]
+	return alternate
+}
+
+// Check the suggested region (or ask placements to pick one) with the same
+// organization, compute and Machine count. If we can't verify it, keep the
+// original error and the usual option to fix the plan in the Launch UI.
+func placementAlternative(ctx context.Context, client flapsutil.FlapsClient, req flaps.GetPlacementsRequest, paid bool, err error) fly.Region {
+	requested := req.Region
+	req.Region = placementRetryRegion(requested, err)
 	if req.Region == "" {
-		req.Region = "any"
+		return fly.Region{}
 	}
 	placements, err := client.GetPlacements(ctx, &req)
 	if err != nil || len(placements) == 0 {
@@ -1108,7 +1188,7 @@ func placementAlternative(ctx context.Context, client flapsutil.FlapsClient, req
 	if p.Count < int(req.Count) || (req.Region != "any" && p.Region != req.Region) {
 		return fly.Region{}
 	}
-	if _, retired := deprecatedRegionReplacements[p.Region]; retired || p.Region == "any" || p.Region == match[1] {
+	if _, retired := deprecatedRegionReplacements[p.Region]; retired || !singlePlacementRegion(p.Region) || p.Region == requested {
 		return fly.Region{}
 	}
 

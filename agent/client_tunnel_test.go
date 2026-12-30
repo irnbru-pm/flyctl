@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"sync/atomic"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/superfly/flyctl/agent/internal/proto"
+	"github.com/superfly/flyctl/internal/flyerr"
 )
 
 const timedOutProbe = `Error contacting Fly.io API when probing "acme": timed out (context deadline exceeded)`
@@ -51,6 +53,38 @@ func probeClient(t *testing.T, replies ...string) (*Client, *atomic.Int32) {
 	client.agentRefusedTokens = true
 
 	return client, attempts
+}
+
+func TestCanceledAgentSocket(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired, stop := context.WithTimeout(t.Context(), 0)
+	defer stop()
+	failed, fail := context.WithCancelCause(t.Context())
+	fail(errors.New("tunnel failed"))
+	mixed, stopMixed := context.WithCancelCause(t.Context())
+	stopMixed(errors.Join(context.Canceled, errors.New("tunnel failed")))
+
+	require.ErrorIs(t, tunnelCommandError(expired, net.ErrClosed), context.DeadlineExceeded)
+	for _, other := range []context.Context{t.Context(), failed, mixed} {
+		require.Equal(t, net.ErrClosed, tunnelCommandError(other, net.ErrClosed))
+	}
+
+	for _, err := range []error{net.ErrClosed, &net.OpError{Op: "read", Err: net.ErrClosed}, &net.OpError{Op: "write", Err: net.ErrClosed}} {
+		got := tunnelCommandError(ctx, err)
+		require.ErrorIs(t, got, err)
+		require.True(t, flyerr.IsExpected(got))
+	}
+	for _, err := range []error{
+		io.EOF,
+		&net.OpError{Op: "dial", Err: net.ErrClosed},
+		&net.OpError{Op: "read", Err: context.DeadlineExceeded},
+		errors.New(net.ErrClosed.Error()),
+		errors.Join(net.ErrClosed, errors.New("agent failed")),
+	} {
+		require.Equal(t, err, tunnelCommandError(ctx, err))
+		require.Equal(t, err, tunnelCommandError(expired, err))
+	}
 }
 
 func TestWaitForTunnelRetriesTimedOutProbe(t *testing.T) {

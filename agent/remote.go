@@ -13,6 +13,22 @@ import (
 	"github.com/superfly/flyctl/iostreams"
 )
 
+type reportedTunnelError struct{ error }
+
+func (e reportedTunnelError) Unwrap() error { return e.error }
+
+// IsReportedTunnelError reports whether BringUpAgent handled a dialer
+// failure. Stop at joined errors so an independent failure stays visible.
+func IsReportedTunnelError(err error) bool {
+	for ; err != nil; err = errors.Unwrap(err) {
+		if _, ok := err.(reportedTunnelError); ok {
+			return true
+		}
+	}
+
+	return false
+}
+
 func BringUpAgent(ctx context.Context, client wireguard.WebClient, app *fly.AppCompact, network string, quiet bool) (*Client, Dialer, error) {
 	io := iostreams.FromContext(ctx)
 
@@ -20,10 +36,7 @@ func BringUpAgent(ctx context.Context, client wireguard.WebClient, app *fly.AppC
 	slug := app.Organization.Slug
 	name := app.Name
 	if err != nil {
-		// lock reports these directly, including for callers outside BringUpAgent.
-		switch err.(type) {
-		case alreadyStartingError, startLockError:
-		default:
+		if !IsReportedStartError(err) {
 			captureError(ctx, err, "agent-remote", slug, name)
 		}
 
@@ -39,7 +52,9 @@ func BringUpAgent(ctx context.Context, client wireguard.WebClient, app *fly.AppC
 			code = tracing.WorkflowErrorWireGuardTunnelSetup
 		}
 		// Keep the existing CLI error chain while recording a typed cause.
-		return nil, nil, tracing.WithWorkflowErrorCode(fmt.Errorf("ssh: can't build tunnel for %s: %w\n", slug, err), code)
+		err = fmt.Errorf("ssh: can't build tunnel for %s: %w\n", slug, err)
+
+		return nil, nil, tracing.WithWorkflowErrorCode(reportedTunnelError{err}, code)
 	}
 
 	if !quiet {
